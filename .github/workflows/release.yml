@@ -24,17 +24,15 @@ jobs:
             os: windows-latest
           - name: linux
             os: ubuntu-22.04
-          - name: macos
-            os: macos-latest
 
-    steps:
+    steps: &desktop-steps
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: v3/package-lock.json
 
@@ -81,11 +79,27 @@ jobs:
           "$PY" ../.github/scripts/updater_manifest.py --check-key src-tauri/tauri.conf.json $(find src-tauri/target/release/bundle -name "*.sig")
 
       - name: Upload desktop bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.name }}
           path: v3/src-tauri/target/release/bundle/**
           if-no-files-found: warn
+
+  # macOS runners are often unavailable ("job was not acquired by Runner"),
+  # so this build is optional: the release goes out with whatever it makes.
+  macos:
+    name: Desktop (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: v3
+    strategy:
+      matrix:
+        include:
+          - name: macos
+            os: macos-15
+    steps: *desktop-steps
 
   android:
     name: Android
@@ -96,12 +110,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: v3/package-lock.json
 
@@ -118,7 +132,7 @@ jobs:
             x86_64-linux-android
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
@@ -171,7 +185,7 @@ jobs:
         run: npm run tauri:android:build
 
       - name: Upload Android artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android
           path: |
@@ -180,18 +194,22 @@ jobs:
 
   release:
     name: Create Release
-    needs: [desktop, android]
+    needs: [desktop, macos, android]
     runs-on: ubuntu-22.04
-    if: startsWith(github.ref, 'refs/tags/v3.')
+    # Windows, Linux and Android are required; macOS is added when it built.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v3.')
+      && needs.desktop.result == 'success'
+      && needs.android.result == 'success'
 
     steps:
       - name: Checkout (manifest script and app version)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: src
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -240,7 +258,7 @@ jobs:
             release-assets "${GITHUB_REF_NAME}" "${APP_VERSION}" "${GITHUB_REPOSITORY}"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: false
           # The updater reads releases/latest/download/<os>-<arch>.json
