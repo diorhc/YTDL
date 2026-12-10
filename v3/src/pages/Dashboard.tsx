@@ -1,4 +1,6 @@
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
+import { isActiveStatus } from "@/lib/downloadStatus";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { useAtomValue } from "jotai";
@@ -18,10 +20,11 @@ import {
   Activity,
 } from "lucide-react";
 import { downloadsAtom, feedsAtom, platformAtom } from "@/store/atoms";
-import { useDownloads } from "@/hooks/useDownloads";
 import { useRss } from "@/hooks/useRss";
 import type { DownloadItem } from "@/lib/tauri";
 import { formatBytes } from "@/lib/utils";
+import { displayTitle } from "@/lib/links";
+import { AnimatedNumber } from "@/components/AnimatedNumber";
 
 export function DashboardPage() {
   const { t } = useTranslation();
@@ -29,12 +32,11 @@ export function DashboardPage() {
   const downloads = useAtomValue(downloadsAtom);
   const feeds = useAtomValue(feedsAtom);
   const platform = useAtomValue(platformAtom);
-  useDownloads(); // Ensures event listeners are registered and data is loaded
   useRss();
 
   const stats = useMemo(() => {
     const active = downloads.filter(
-      (d) => d.status === "downloading" || d.status === "queued",
+      (d) => isActiveStatus(d.status),
     ).length;
     const completed = downloads.filter((d) => d.status === "completed").length;
     const failed = downloads.filter((d) => d.status === "error").length;
@@ -59,7 +61,7 @@ export function DashboardPage() {
   const activeDownloads = useMemo(
     () =>
       downloads.filter(
-        (d) => d.status === "downloading" || d.status === "queued",
+        (d) => isActiveStatus(d.status),
       ),
     [downloads],
   );
@@ -67,11 +69,7 @@ export function DashboardPage() {
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="px-4 sm:px-6 pt-6 pb-4">
-        <h1 className="text-2xl text-muted-foreground mt-0.5 header-subtitle">
-          {t("app.description")}
-        </h1>
-      </div>
+      <PageHeader title={t("app.name")} description={t("app.description")} />
 
       <ScrollArea className="flex-1 px-4 sm:px-6">
         <div className="space-y-6 pb-6">
@@ -80,34 +78,34 @@ export function DashboardPage() {
             <StatCard
               icon={<Download className="w-5 h-5" />}
               label={t("dashboard.totalDownloads")}
-              value={String(stats.total)}
-              color="text-primary dark:text-primary-foreground"
+              value={<AnimatedNumber value={stats.total} />}
+              color="text-primary"
               bgColor="bg-primary/10 dark:bg-primary/20"
               gradient="from-primary/10 to-transparent"
             />
             <StatCard
               icon={<Activity className="w-5 h-5" />}
               label={t("dashboard.active")}
-              value={String(stats.active)}
-              color="text-blue-500 dark:text-blue-400"
-              bgColor="bg-blue-500/10 dark:bg-blue-500/20"
-              gradient="from-blue-500/10 to-transparent"
+              value={<AnimatedNumber value={stats.active} />}
+              color="text-status-active"
+              bgColor="bg-status-active/12"
+              gradient="from-status-active/10 to-transparent"
             />
             <StatCard
               icon={<CheckCircle2 className="w-5 h-5" />}
               label={t("download.completed")}
-              value={String(stats.completed)}
-              color="text-emerald-500 dark:text-emerald-400"
-              bgColor="bg-emerald-500/10 dark:bg-emerald-500/20"
-              gradient="from-emerald-500/10 to-transparent"
+              value={<AnimatedNumber value={stats.completed} />}
+              color="text-status-done"
+              bgColor="bg-status-done/12"
+              gradient="from-status-done/10 to-transparent"
             />
             <StatCard
               icon={<HardDrive className="w-5 h-5" />}
               label={t("dashboard.storageUsed")}
               value={formatBytes(stats.totalSize)}
-              color="text-amber-500 dark:text-amber-400"
-              bgColor="bg-amber-500/10 dark:bg-amber-500/20"
-              gradient="from-amber-500/10 to-transparent"
+              color="text-status-paused"
+              bgColor="bg-status-paused/12"
+              gradient="from-status-paused/10 to-transparent"
             />
           </div>
 
@@ -124,7 +122,7 @@ export function DashboardPage() {
               title={t("nav.download")}
               description={t("dashboard.downloadDesc")}
               onClick={() => navigate("/download")}
-              gradient="from-primary/20 to-primary/5"
+              gradient="from-primary/10 to-transparent"
               iconColor="text-primary"
               isCompact={platform === "android"}
             />
@@ -135,8 +133,8 @@ export function DashboardPage() {
                 count: feeds.length,
               })}
               onClick={() => navigate("/rss")}
-              gradient="from-purple-500/20 to-purple-500/5"
-              iconColor="text-purple-500"
+              gradient="from-primary/10 to-transparent"
+              iconColor="text-primary"
               isCompact={platform === "android"}
             />
             <QuickAction
@@ -144,8 +142,8 @@ export function DashboardPage() {
               title={t("nav.transcribe")}
               description={t("dashboard.transcribeDesc")}
               onClick={() => navigate("/transcribe")}
-              gradient="from-emerald-500/20 to-emerald-500/5"
-              iconColor="text-emerald-500"
+              gradient="from-primary/10 to-transparent"
+              iconColor="text-primary"
               isCompact={platform === "android"}
             />
           </div>
@@ -156,7 +154,7 @@ export function DashboardPage() {
               <CardContent className="p-4">
                 <div className="flex items-center justify-between mb-3">
                   <h2 className="text-sm font-semibold flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-blue-500" />
+                    <Activity className="w-4 h-4 text-status-active" />
                     {t("dashboard.activeDownloads")}
                   </h2>
                   <Button
@@ -166,7 +164,7 @@ export function DashboardPage() {
                     onClick={() => navigate("/download")}
                   >
                     {t("dashboard.viewAll")}
-                    <ArrowRight className="w-3 h-3 ml-1" />
+                    <ArrowRight className="w-3 h-3 ms-1 rtl:rotate-180" />
                   </Button>
                 </div>
                 <div className="space-y-3">
@@ -194,7 +192,7 @@ export function DashboardPage() {
                     onClick={() => navigate("/download")}
                   >
                     {t("dashboard.viewAll")}
-                    <ArrowRight className="w-3 h-3 ml-1" />
+                    <ArrowRight className="w-3 h-3 ms-1 rtl:rotate-180" />
                   </Button>
                 </div>
                 <div className="space-y-2">
@@ -219,7 +217,7 @@ export function DashboardPage() {
                   className="rounded-lg"
                   onClick={() => navigate("/download")}
                 >
-                  <Download className="w-3.5 h-3.5 mr-1.5" />
+                  <Download className="w-3.5 h-3.5 me-1.5" />
                   {t("dashboard.startDownloading")}
                 </Button>
               </CardContent>
@@ -241,15 +239,15 @@ function StatCard({
   bgColor,
   gradient,
 }: {
-  icon: React.ReactNode;
+  icon: ReactNode;
   label: string;
-  value: string;
+  value: ReactNode;
   color: string;
   bgColor: string;
   gradient?: string;
 }) {
   return (
-    <div className="relative overflow-hidden rounded-[20px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 p-4 shadow-sm">
+    <div className="relative overflow-hidden surface-card p-4 shadow-sm">
       {gradient && (
         <div
           className={`absolute inset-0 bg-gradient-to-br ${gradient} opacity-50 pointer-events-none`}
@@ -262,7 +260,7 @@ function StatCard({
           {icon}
         </div>
         <div>
-          <p className="text-xl sm:text-2xl font-bold tracking-tight">
+          <p className="num text-xl sm:text-2xl font-bold tracking-tight">
             {value}
           </p>
           <p className="text-xs text-muted-foreground mt-0.5 font-medium">
@@ -283,7 +281,7 @@ function QuickAction({
   iconColor,
   isCompact = false,
 }: {
-  icon: React.ReactNode;
+  icon: ReactNode;
   title: string;
   description: string;
   onClick: () => void;
@@ -296,7 +294,7 @@ function QuickAction({
     return (
       <button
         onClick={onClick}
-        className={`relative overflow-hidden group flex items-center justify-center w-16 h-16 rounded-full bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 transition-all active:scale-95 shadow-sm hover:shadow-md ${iconColor}`}
+        className={`relative overflow-hidden group flex items-center justify-center w-16 h-16 rounded-full surface-fill transition-all active:scale-95 shadow-sm hover:shadow-md ${iconColor}`}
       >
         <div
           className={`absolute inset-0 bg-gradient-to-r ${gradient} opacity-30 group-hover:opacity-50 transition-opacity`}
@@ -309,7 +307,7 @@ function QuickAction({
   return (
     <button
       onClick={onClick}
-      className="relative overflow-hidden group flex items-center gap-4 p-4 rounded-[20px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 text-left transition-all active:scale-[0.98] shadow-sm hover:shadow-md"
+      className="relative overflow-hidden group flex items-center gap-4 p-4 surface-card text-start transition-all active:scale-[0.98] shadow-sm hover:shadow-md"
     >
       <div
         className={`absolute inset-0 bg-gradient-to-r ${gradient} opacity-30 group-hover:opacity-50 transition-opacity`}
@@ -331,8 +329,8 @@ function QuickAction({
 
 function ActiveDownloadRow({ download }: { download: DownloadItem }) {
   return (
-    <div className="flex items-center gap-4 p-3 rounded-[16px] bg-background/50 backdrop-blur-md border border-border/50 dark:border-white/10 hover:bg-accent/20 transition-colors">
-      <div className="relative w-16 h-12 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 dark:border-white/10 shadow-sm">
+    <div className="flex items-center gap-4 p-3 surface-inset hover:bg-accent/20 transition-colors">
+      <div className="relative w-16 h-12 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 shadow-sm">
         {download.thumbnail ? (
           <img
             src={download.thumbnail}
@@ -348,16 +346,16 @@ function ActiveDownloadRow({ download }: { download: DownloadItem }) {
       </div>
       <div className="flex-1 min-w-0">
         <p className="text-sm font-semibold truncate leading-tight">
-          {download.title}
+          {displayTitle(download.title).title}
         </p>
         <div className="flex items-center gap-3 mt-1.5">
           <div className="flex-1 h-1.5 bg-muted/50 rounded-full overflow-hidden">
             <div
-              className="h-full bg-blue-500 rounded-full transition-all duration-300"
+              className="h-full bg-status-active rounded-full transition-[width] duration-300"
               style={{ width: `${download.progress}%` }}
             />
           </div>
-          <span className="text-[10px] font-medium text-muted-foreground w-8 text-right flex-shrink-0">
+          <span className="text-[10px] font-medium text-muted-foreground w-8 text-end flex-shrink-0">
             {Math.round(download.progress)}%
           </span>
         </div>
@@ -378,12 +376,14 @@ function RecentDownloadRow({ download }: { download: DownloadItem }) {
   const statusIcon = () => {
     switch (download.status) {
       case "completed":
-        return <CheckCircle2 className="w-4 h-4 text-emerald-500" />;
+        return <CheckCircle2 className="w-4 h-4 text-status-done" />;
       case "error":
         return <AlertCircle className="w-4 h-4 text-destructive" />;
       case "downloading":
       case "queued":
-        return <Activity className="w-4 h-4 text-blue-500 animate-pulse" />;
+        return (
+          <Activity className="w-4 h-4 text-status-active animate-pulse motion-reduce:animate-none" />
+        );
       default:
         return <Clock className="w-4 h-4 text-muted-foreground" />;
     }
@@ -391,7 +391,7 @@ function RecentDownloadRow({ download }: { download: DownloadItem }) {
 
   return (
     <div className="flex items-center gap-4 p-3 rounded-[16px] hover:bg-muted/30 transition-colors border border-transparent hover:border-border/50 dark:hover:border-white/10">
-      <div className="relative w-14 h-10 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 dark:border-white/10 shadow-sm">
+      <div className="relative w-14 h-10 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 shadow-sm">
         {download.thumbnail ? (
           <img
             src={download.thumbnail}
@@ -406,7 +406,7 @@ function RecentDownloadRow({ download }: { download: DownloadItem }) {
       </div>
       <div className="flex-1 min-w-0 flex flex-col justify-center">
         <p className="text-sm font-medium truncate leading-snug">
-          {download.title}
+          {displayTitle(download.title).title}
         </p>
         <p className="text-[11px] text-muted-foreground mt-0.5 font-medium">
           {formatText}

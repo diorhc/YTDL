@@ -1,4 +1,9 @@
 <resources>
     <string name="app_name">YTDL</string>
     <string name="main_activity_title">YTDL</string>
+    <string name="downloads_channel">Downloads</string>
+    <plurals name="downloads_active">
+        <item quantity="one">Downloading %d video</item>
+        <item quantity="other">Downloading %d videos</item>
+    </plurals>
 </resources>

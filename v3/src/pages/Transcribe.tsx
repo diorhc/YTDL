@@ -1,5 +1,7 @@
 import { useTranslation } from "react-i18next";
-import { useState, useCallback, useEffect } from "react";
+import { PageHeader } from "@/components/layout/PageHeader";
+import { useState, useCallback, useEffect, useMemo } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -16,7 +18,23 @@ import {
   DialogFooter,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { commands } from "@/lib/tauri";
+import { LANGUAGES, TRANSLATE_TARGETS } from "@/lib/languages";
+import { startTranslation } from "@/lib/translateJob";
+import { commands, events, type TranscriptExportFormat } from "@/lib/tauri";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuPortal,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Mic,
   Upload,
@@ -34,8 +52,13 @@ import {
   HardDrive,
   Zap,
   Star,
+  Search,
+  FolderInput,
+  Languages,
+  Captions,
+  Film,
 } from "lucide-react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import type { TranscriptItem, RawTranscriptItem } from "@/lib/tauri";
@@ -47,6 +70,20 @@ interface TranscriptProgressPayload {
   text?: string;
   language?: string;
   error?: string;
+  hasSegments?: boolean;
+}
+
+/** Up to ~140 characters of `text` around the first match of `query`. */
+function snippetAround(text: string, query: string) {
+  const at = text.toLowerCase().indexOf(query.toLowerCase());
+  if (at < 0) return null;
+  const start = Math.max(0, at - 60);
+  const end = Math.min(text.length, at + query.length + 80);
+  return {
+    before: (start > 0 ? "…" : "") + text.slice(start, at),
+    match: text.slice(at, at + query.length),
+    after: text.slice(at + query.length, end) + (end < text.length ? "…" : ""),
+  };
 }
 
 function normalizeTranscriptStatus(status?: string): TranscriptItem["status"] {
@@ -62,6 +99,7 @@ function normalizeTranscriptStatus(status?: string): TranscriptItem["status"] {
 }
 
 function CopyButton({ text }: { text: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
     try {
@@ -75,7 +113,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       onClick={handleCopy}
-      title="Copy to clipboard"
+      title={t("messages.copy")}
       className="flex-shrink-0 p-1.5 rounded hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
     >
       {copied ? (
@@ -94,10 +132,19 @@ export function TranscribePage() {
   const [activeTab, setActiveTab] = useState("new");
   const [provider, setProvider] = useState<"api" | "local">("api");
   const [apiKey, setApiKey] = useState("");
+  const [translateEngine, setTranslateEngine] = useState<TranslateEngine>("auto");
+  const [offlineLangs, setOfflineLangs] = useState<string[]>([]);
+  useEffect(() => {
+    commands
+      .offlineTranslationLanguages()
+      .then(setOfflineLangs)
+      .catch(() => setOfflineLangs([]));
+  }, []);
   const [apiModel, setApiModel] = useState("whisper-1");
   const [selectedLocalModel, setSelectedLocalModel] = useState("whisper-base");
   const [showSetupDialog, setShowSetupDialog] = useState(false);
   const [isConfigured, setIsConfigured] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [setupSaving, setSetupSaving] = useState(false);
   const [setupError, setSetupError] = useState("");
   const [apiChecking, setApiChecking] = useState(false);
@@ -118,6 +165,8 @@ export function TranscribePage() {
         duration: item.durationSecs ? String(item.durationSecs) : "",
         createdAt: item.createdAt || "",
         error: item.error || "",
+        hasSegments: Boolean(item.hasSegments),
+        sourcePath: sourceValue,
       };
     },
     [],
@@ -139,6 +188,7 @@ export function TranscribePage() {
           (settings.transcribe_provider as "api" | "local") || "api";
         setProvider(storedProvider);
         setApiKey(settings.openai_api_key || "");
+        setTranslateEngine((settings.translate_provider as TranslateEngine) || "auto");
         setApiModel(settings.openai_model || "whisper-1");
         const storedModel = settings.local_model_id || "whisper-base";
         const resolvedModel = LOCAL_MODELS.some((m) => m.id === storedModel)
@@ -146,14 +196,14 @@ export function TranscribePage() {
           : "whisper-base";
         setSelectedLocalModel(resolvedModel);
         const configured = settings.transcription_configured === "true";
+        // No auto-open: the setup dialog appears when the user actually
+        // starts a transcription (see handleTranscribeUrl/handleFileUpload).
         setIsConfigured(configured);
-        if (!configured) {
-          setShowSetupDialog(true);
-        }
       })
       .catch((err) =>
         console.error("Failed to load transcription settings:", err),
-      );
+      )
+      .finally(() => setConfigLoaded(true));
   }, [refreshTranscripts]);
 
   useEffect(() => {
@@ -171,6 +221,7 @@ export function TranscribePage() {
                 text: payload.text ?? item.text,
                 language: payload.language ?? item.language,
                 error: payload.error ?? item.error,
+                hasSegments: payload.hasSegments ?? item.hasSegments,
               }
             : item,
         ),
@@ -246,6 +297,8 @@ export function TranscribePage() {
         status: "processing",
         progress: 0,
         createdAt: new Date().toISOString(),
+        hasSegments: false,
+        sourcePath: source,
       };
       setItems((prev) => [item, ...prev]);
       setUrl("");
@@ -254,6 +307,74 @@ export function TranscribePage() {
       toast.error(t("transcribe.startFailed", { error: String(err) }));
     }
   }, [url, provider, apiModel, selectedLocalModel, isConfigured, t]);
+
+  // Translated copy appears as a new history item; progress comes through
+  // the same "transcription-progress" events as a transcription.
+  const handleTranslate = useCallback(
+    async (item: TranscriptItem, code: string, english: string) => {
+      try {
+        // Offline translation runs in the background; the copy's row shows progress.
+        const started = await startTranslation(item.id, code, english);
+        setItems((prev) => [
+          {
+            ...item,
+            id: started.id,
+            title: started.title,
+            status: "processing",
+            progress: 0,
+            text: "",
+            language: code,
+            createdAt: new Date().toISOString(),
+            hasSegments: false,
+          },
+          ...prev,
+        ]);
+        toast.success(
+          started.offline
+            ? t("transcribe.translateStartedOffline")
+            : t("transcribe.translateStarted"),
+        );
+      } catch (err) {
+        const code = String(err);
+        toast.error(
+          code === "no_api_key"
+            ? t("transcribe.translateNoKey")
+            : code === "offline_unsupported"
+              ? t("transcribe.translateOfflineUnsupported")
+              : t("transcribe.translateFailed", { error: code }),
+        );
+      }
+    },
+    [t],
+  );
+
+  const startFiles = useCallback(async (files: string[]) => {
+    for (const filePath of files) {
+      try {
+        const id = await commands.startTranscription(
+          filePath,
+          provider === "api" ? apiModel : selectedLocalModel,
+        );
+        const fileName = filePath.split(/[/\\]/).pop() || filePath;
+        setItems((prev) => [
+          {
+            id,
+            title: fileName,
+            source: "file",
+            status: "processing",
+            progress: 0,
+            createdAt: new Date().toISOString(),
+            hasSegments: false,
+            sourcePath: filePath,
+          },
+          ...prev,
+        ]);
+      } catch (err) {
+        toast.error(t("transcribe.fileStartFailed", { error: String(err) }));
+      }
+    }
+    setActiveTab("history");
+  }, [provider, apiModel, selectedLocalModel, t]);
 
   const handleFileUpload = useCallback(async () => {
     if (!isConfigured) {
@@ -271,31 +392,23 @@ export function TranscribePage() {
       ],
     });
     if (!selected) return;
-    const files = Array.isArray(selected) ? selected : [selected];
-    for (const filePath of files) {
-      try {
-        const id = await commands.startTranscription(
-          filePath,
-          provider === "api" ? apiModel : selectedLocalModel,
-        );
-        const fileName = filePath.split(/[/\\]/).pop() || filePath;
-        setItems((prev) => [
-          {
-            id,
-            title: fileName,
-            source: "file",
-            status: "processing",
-            progress: 0,
-            createdAt: new Date().toISOString(),
-          },
-          ...prev,
-        ]);
-      } catch (err) {
-        toast.error(t("transcribe.fileStartFailed", { error: String(err) }));
-      }
+    await startFiles(Array.isArray(selected) ? selected : [selected]);
+  }, [isConfigured, startFiles]);
+
+  // "Transcribe" from a finished download's menu arrives as router state.
+  const location = useLocation();
+  const navigate = useNavigate();
+  const incomingFile = (location.state as { transcribeFile?: string } | null)
+    ?.transcribeFile;
+  useEffect(() => {
+    if (!incomingFile || !configLoaded) return;
+    navigate(location.pathname, { replace: true, state: null });
+    if (!isConfigured) {
+      setShowSetupDialog(true);
+      return;
     }
-    setActiveTab("history");
-  }, [provider, apiModel, selectedLocalModel, isConfigured, t]);
+    void startFiles([incomingFile]);
+  }, [incomingFile, configLoaded, isConfigured, startFiles, navigate, location.pathname]);
 
   const handleDeleteTranscript = useCallback(
     async (id: string) => {
@@ -323,38 +436,107 @@ export function TranscribePage() {
     [t],
   );
 
-  const handleDownloadText = useCallback((item: TranscriptItem) => {
-    if (!item.text) return;
-    const blob = new Blob([item.text], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${item.title || "transcript"}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }, []);
+  const handleExport = useCallback(
+    async (item: TranscriptItem, format: TranscriptExportFormat) => {
+      const base = (item.title || "transcript").replace(/\.[^./\\]+$/, "");
+      const path = await save({
+        defaultPath: `${base}.${format}`,
+        filters: [{ name: format.toUpperCase(), extensions: [format] }],
+      });
+      if (!path) return;
+      try {
+        await commands.exportTranscript(item.id, format, path);
+        toast.success(t("transcribe.exported", { file: path.split(/[\\/]/).pop() }));
+      } catch (err) {
+        toast.error(t("transcribe.exportFailed", { error: String(err) }));
+      }
+    },
+    [t],
+  );
+
+  const handleSaveNextToSource = useCallback(
+    async (item: TranscriptItem) => {
+      try {
+        const path = await commands.saveSubtitlesNextToSource(item.id);
+        toast.success(t("transcribe.savedNextTo", { file: path.split(/[\\/]/).pop() }));
+      } catch (err) {
+        toast.error(t("transcribe.exportFailed", { error: String(err) }));
+      }
+    },
+    [t],
+  );
+
+  // Adds the subtitles to a video the user picks, as a soft track (copy, no
+  // re-encoding). The new file appears next to the video.
+  const handleEmbed = useCallback(
+    async (item: TranscriptItem, burn = false) => {
+      const video = await open({
+        multiple: false,
+        directory: false,
+        filters: [
+          {
+            name: t("transcribe.videoFiles"),
+            extensions: ["mp4", "mkv", "webm", "mov", "m4v", "avi"],
+          },
+        ],
+      }).catch(() => null);
+      if (!video || Array.isArray(video)) return;
+      const pending = toast.loading(t(burn ? "transcribe.burning" : "transcribe.embedding"));
+      const off = burn
+        ? await events.onEmbedProgress((p) => {
+            if (p.id === item.id)
+              toast.loading(`${t("transcribe.burning")} ${Math.round(p.progress)}%`, { id: pending });
+          })
+        : undefined;
+      try {
+        const out = await commands.embedTranscript(item.id, video, burn);
+        toast.success(
+          t("transcribe.embedded", { file: out.split(/[\\/]/).pop() }),
+          {
+            id: pending,
+            action: {
+              label: t("transcribe.showInFolder"),
+              onClick: () => void commands.revealPath(out).catch(() => {}),
+            },
+          },
+        );
+      } catch (err) {
+        toast.error(t("transcribe.embedFailed", { error: String(err) }), {
+          id: pending,
+        });
+      } finally {
+        off?.();
+      }
+    },
+    [t],
+  );
+
+  const [query, setQuery] = useState("");
+  const shownItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (i) =>
+        i.title.toLowerCase().includes(q) ||
+        (i.text ?? "").toLowerCase().includes(q),
+    );
+  }, [items, query]);
 
   return (
     <div className="flex flex-col h-full bg-background">
       {/* Header */}
-      <div className="px-4 sm:px-6 pt-6 pb-2 sm:pb-4">
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">
-          {t("transcribe.title")}
-        </h1>
-        <p className="text-sm text-muted-foreground font-medium mt-1">
-          {t("transcribe.subtitle")}
-        </p>
-      </div>
+      <PageHeader
+        title={t("transcribe.title")}
+        description={t("transcribe.subtitle")}
+      />
 
       <div className="px-4 sm:px-6 mb-5">
-        <div className="relative overflow-hidden rounded-[24px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 shadow-sm p-4 sm:p-5">
+        <div className="relative overflow-hidden surface p-4 sm:p-5">
           <div className="absolute inset-0 bg-gradient-to-br from-primary/5 to-transparent pointer-events-none" />
           <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               {provider === "api" ? (
-                <div className="flex items-center gap-2 bg-blue-500/10 text-blue-500 px-3 py-1.5 rounded-xl border border-blue-500/20">
+                <div className="flex items-center gap-2 bg-status-active/10 text-status-active px-3 py-1.5 rounded-xl border border-status-active/20">
                   <Cloud className="w-4 h-4" />
                   <span className="text-xs font-semibold">
                     {t("transcribe.apiEngine")}
@@ -387,7 +569,7 @@ export function TranscribePage() {
               onClick={() => setShowSetupDialog(true)}
               className="w-full sm:w-auto rounded-full h-10 shadow-sm border-border/50 bg-background/50 backdrop-blur-sm hover:bg-muted"
             >
-              <Settings2 className="w-4 h-4 mr-2 text-muted-foreground" />
+              <Settings2 className="w-4 h-4 me-2 text-muted-foreground" />
               {t("settings.title")}
             </Button>
           </div>
@@ -439,19 +621,13 @@ export function TranscribePage() {
           className="flex-1 flex flex-col min-h-0"
         >
           <TabsList className="grid w-full grid-cols-2 gap-2 bg-muted/50 p-1 rounded-full mb-5">
-            <TabsTrigger
-              value="new"
-              className="w-full rounded-full data-[state=active]:bg-background data-[state=active]:shadow-sm"
-            >
+            <TabsTrigger value="new" className="w-full rounded-full">
               {t("transcribe.new")}
             </TabsTrigger>
-            <TabsTrigger
-              value="history"
-              className="w-full rounded-full data-[state=active]:bg-background data-[state=active]:shadow-sm"
-            >
+            <TabsTrigger value="history" className="w-full rounded-full">
               {t("transcribe.history")}
               {items.length > 0 && (
-                <span className="ml-1.5 text-[10px] font-bold bg-muted-foreground/20 text-muted-foreground px-1.5 py-0.5 rounded-full">
+                <span className="ms-1.5 text-[10px] font-bold bg-muted-foreground/20 text-muted-foreground px-1.5 py-0.5 rounded-full">
                   {items.length}
                 </span>
               )}
@@ -466,7 +642,7 @@ export function TranscribePage() {
             <div className="max-w-5xl mx-auto space-y-6 py-4 sm:py-8 px-4">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
                 {/* URL Input */}
-                <div className="relative overflow-hidden rounded-[20px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 shadow-sm p-4 sm:p-5 hover:border-white/20 transition-colors">
+                <div className="relative overflow-hidden surface-card p-4 sm:p-5 hover:border-foreground/20 transition-colors">
                   <div className="flex flex-col gap-5">
                     <div className="flex items-center gap-2 mb-1">
                       <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary">
@@ -480,6 +656,7 @@ export function TranscribePage() {
                       <Input
                         value={url}
                         onChange={(e) => setUrl(e.target.value)}
+                        dir="ltr"
                         placeholder={t("transcribe.urlPlaceholder")}
                         onKeyDown={(e) =>
                           e.key === "Enter" && handleTranscribeUrl()
@@ -491,7 +668,7 @@ export function TranscribePage() {
                         disabled={!url.trim()}
                         className="h-12 rounded-full px-6 font-semibold shadow-sm w-full sm:w-auto"
                       >
-                        <Mic className="w-4 h-4 mr-2" />
+                        <Mic className="w-4 h-4 me-2" />
                         {t("transcribe.start")}
                       </Button>
                     </div>
@@ -499,7 +676,7 @@ export function TranscribePage() {
                 </div>
 
                 {/* File Upload */}
-                <div className="relative overflow-hidden rounded-[20px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 shadow-sm p-4 sm:p-5 hover:border-white/20 transition-colors">
+                <div className="relative overflow-hidden surface-card p-4 sm:p-5 hover:border-foreground/20 transition-colors">
                   <div className="flex flex-col gap-4">
                     <div className="flex items-center gap-2">
                       <div className="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary">
@@ -538,19 +715,48 @@ export function TranscribePage() {
                 <p className="text-sm">{t("transcribe.noHistory")}</p>
               </div>
             ) : (
-              <ScrollArea className="h-full">
-                <div className="space-y-3 pr-3">
-                  {items.map((item) => (
-                    <TranscriptCard
-                      key={item.id}
-                      item={item}
-                      onCopy={handleCopyText}
-                      onDownload={handleDownloadText}
-                      onDelete={handleDeleteTranscript}
-                    />
-                  ))}
+              <div className="flex h-full flex-col gap-3">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute start-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={t("transcribe.searchPlaceholder")}
+                    aria-label={t("transcribe.searchPlaceholder")}
+                    className="h-10 rounded-full ps-10"
+                  />
                 </div>
-              </ScrollArea>
+                {shownItems.length === 0 ? (
+                  <p className="py-10 text-center text-sm text-muted-foreground">
+                    {t("transcribe.noMatches")}
+                  </p>
+                ) : (
+                  <ScrollArea className="min-h-0 flex-1">
+                    <div className="space-y-3 pe-3">
+                      {shownItems.map((item) => (
+                        <TranscriptCard
+                          key={item.id}
+                          item={item}
+                          query={query.trim()}
+                          onCopy={handleCopyText}
+                          onExport={handleExport}
+                          onSaveNextToSource={handleSaveNextToSource}
+                          onEmbed={handleEmbed}
+                          onTranslate={handleTranslate}
+                          translateEngine={translateEngine}
+                          onTranslateEngine={(v) => {
+                            setTranslateEngine(v);
+                            saveSetting("translate_provider", v);
+                          }}
+                          offlineLangs={offlineLangs}
+                          onDelete={handleDeleteTranscript}
+                        />
+                      ))}
+                    </div>
+                  </ScrollArea>
+                )}
+              </div>
             )}
           </TabsContent>
         </Tabs>
@@ -561,19 +767,34 @@ export function TranscribePage() {
 
 function TranscriptCard({
   item,
+  query,
   onCopy,
-  onDownload,
+  onExport,
+  onSaveNextToSource,
+  onEmbed,
+  onTranslate,
+  translateEngine,
+  onTranslateEngine,
+  offlineLangs,
   onDelete,
 }: {
   item: TranscriptItem;
+  query: string;
   onCopy: (text?: string) => void;
-  onDownload: (item: TranscriptItem) => void;
+  onExport: (item: TranscriptItem, format: TranscriptExportFormat) => void;
+  onSaveNextToSource: (item: TranscriptItem) => void;
+  onEmbed: (item: TranscriptItem, burn?: boolean) => void;
+  onTranslate: (item: TranscriptItem, code: string, english: string) => void;
+  translateEngine: TranslateEngine;
+  onTranslateEngine: (v: TranslateEngine) => void;
+  offlineLangs: string[];
   onDelete: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const snippet = query && item.text ? snippetAround(item.text, query) : null;
 
   return (
-    <div className="relative overflow-hidden rounded-[20px] bg-card/60 backdrop-blur-md border border-border/50 dark:border-white/10 shadow-sm p-4 hover:bg-card/80 transition-colors">
+    <div className="relative overflow-hidden surface-card p-4 hover:bg-accent/40 transition-colors">
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -585,19 +806,19 @@ function TranscriptCard({
             </Badge>
             {item.status === "completed" && (
               <span className="flex items-center text-[10px] font-medium text-green-500 bg-green-500/10 px-1.5 py-0.5 rounded-md border border-green-500/20">
-                <CheckCircle2 className="w-3 h-3 mr-1" />
+                <CheckCircle2 className="w-3 h-3 me-1" />
                 {t("common.done")}
               </span>
             )}
             {item.status === "error" && (
               <span className="flex items-center text-[10px] font-medium text-destructive bg-destructive/10 px-1.5 py-0.5 rounded-md border border-destructive/20">
-                <AlertCircle className="w-3 h-3 mr-1" />
+                <AlertCircle className="w-3 h-3 me-1" />
                 {t("common.error")}
               </span>
             )}
             {(item.status === "pending" || item.status === "processing") && (
               <span className="flex items-center text-[10px] font-medium text-yellow-500 bg-yellow-500/10 px-1.5 py-0.5 rounded-md border border-yellow-500/20">
-                <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                <Loader2 className="w-3 h-3 me-1 animate-spin" />
                 {t("transcribe.processing")}
               </span>
             )}
@@ -629,7 +850,17 @@ function TranscriptCard({
           {item.text && (
             <div className="mt-3">
               <p className="text-xs text-muted-foreground line-clamp-3 leading-relaxed">
-                {item.text}
+                {snippet ? (
+                  <>
+                    {snippet.before}
+                    <mark className="rounded-sm bg-primary/20 px-0.5 text-foreground">
+                      {snippet.match}
+                    </mark>
+                    {snippet.after}
+                  </>
+                ) : (
+                  item.text
+                )}
               </p>
             </div>
           )}
@@ -641,24 +872,125 @@ function TranscriptCard({
               <Button
                 variant="ghost"
                 size="icon"
+                aria-label={t("transcribe.copyText", "Copy text")}
                 className="h-8 w-8 rounded-lg hover:bg-muted"
                 onClick={() => onCopy(item.text)}
               >
                 <Copy className="w-4 h-4 text-muted-foreground" />
               </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 rounded-lg hover:bg-muted"
-                onClick={() => onDownload(item)}
-              >
-                <Download className="w-4 h-4 text-muted-foreground" />
-              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={t("transcribe.export")}
+                    className="h-8 w-8 rounded-lg hover:bg-muted"
+                  >
+                    <Download className="w-4 h-4 text-muted-foreground" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[13rem]">
+                  <DropdownMenuItem
+                    disabled={!item.hasSegments}
+                    onSelect={() => onExport(item, "srt")}
+                  >
+                    {t("transcribe.exportSrt")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!item.hasSegments}
+                    onSelect={() => onExport(item, "vtt")}
+                  >
+                    {t("transcribe.exportVtt")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => onExport(item, "txt")}>
+                    {t("transcribe.exportTxt")}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuSub>
+                    <DropdownMenuSubTrigger>
+                      <Languages className="me-2 h-4 w-4" />
+                      {t("transcribe.translateTo")}
+                    </DropdownMenuSubTrigger>
+                    <DropdownMenuPortal>
+                      <DropdownMenuSubContent className="max-h-80 overflow-y-auto">
+                        <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                          {t("transcribe.translateEngine")}
+                        </DropdownMenuLabel>
+                        <DropdownMenuRadioGroup
+                          value={translateEngine}
+                          onValueChange={(v) => onTranslateEngine(v as TranslateEngine)}
+                        >
+                          {TRANSLATE_ENGINES.map((e) => (
+                            <DropdownMenuRadioItem
+                              key={e}
+                              value={e}
+                              onSelect={(ev) => ev.preventDefault()}
+                            >
+                              {t(`transcribe.translateVia.${e}`)}
+                            </DropdownMenuRadioItem>
+                          ))}
+                        </DropdownMenuRadioGroup>
+                        <DropdownMenuSeparator />
+                        {TRANSLATE_TARGETS.map((l) => {
+                          const offline =
+                            offlineCode(item.language) !== offlineCode(l.code) &&
+                            offlineLangs.includes(offlineCode(item.language)) &&
+                            offlineLangs.includes(offlineCode(l.code));
+                          return (
+                            <DropdownMenuItem
+                              key={l.code}
+                              disabled={l.code === item.language}
+                              onSelect={() => onTranslate(item, l.code, l.english)}
+                            >
+                              <span className="flex-1">
+                                {LANGUAGES.find((x) => x.code === l.code)?.name ?? l.english}
+                              </span>
+                              {offline && (
+                                <span
+                                  className="ms-3 text-[10px] text-muted-foreground"
+                                  title={t("transcribe.offlineHint")}
+                                >
+                                  {t("transcribe.offlineTag")}
+                                </span>
+                              )}
+                            </DropdownMenuItem>
+                          );
+                        })}
+                      </DropdownMenuSubContent>
+                    </DropdownMenuPortal>
+                  </DropdownMenuSub>
+                  {item.hasSegments && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onSelect={() => onEmbed(item)}>
+                        <Film className="me-2 h-4 w-4" />
+                        {t("transcribe.embedInVideo")}
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => onEmbed(item, true)}>
+                        <Captions className="me-2 h-4 w-4" />
+                        {t("transcribe.burnInVideo")}
+                      </DropdownMenuItem>
+                      {item.source === "file" && (
+                        <DropdownMenuItem onSelect={() => onSaveNextToSource(item)}>
+                          <FolderInput className="me-2 h-4 w-4" />
+                          {t("transcribe.saveNextToFile")}
+                        </DropdownMenuItem>
+                      )}
+                    </>
+                  )}
+                  {!item.hasSegments && (
+                    <p className="px-2 py-1.5 text-[11px] leading-snug text-muted-foreground">
+                      {t("transcribe.noTimings")}
+                    </p>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           )}
           <Button
             variant="ghost"
             size="icon"
+            aria-label={t("common.delete", "Delete")}
             className="h-8 w-8 rounded-lg hover:bg-destructive/10 hover:text-destructive text-muted-foreground"
             onClick={() => onDelete(item.id)}
           >
@@ -771,6 +1103,11 @@ function RatingDots({
   );
 }
 
+type TranslateEngine = "auto" | "offline" | "openai" | "free";
+const TRANSLATE_ENGINES: TranslateEngine[] = ["auto", "offline", "openai", "free"];
+/** "pt-BR" -> "pt": offline models are per base language. */
+const offlineCode = (code?: string | null) => (code ?? "").toLowerCase().split(/[-_]/)[0];
+
 /* ─── Transcription Setup Dialog ─────────────────────── */
 
 function TranscriptionSetupDialog({
@@ -857,7 +1194,7 @@ function TranscriptionSetupDialog({
 
           {provider === "api" ? (
             <div className="space-y-4">
-              <div className="rounded-lg border p-3 bg-blue-500/5">
+              <div className="rounded-lg border p-3 bg-status-active/5">
                 <p className="text-xs text-muted-foreground">
                   {t("transcribe.apiDesc")}
                 </p>
@@ -888,15 +1225,15 @@ function TranscriptionSetupDialog({
                   disabled={apiChecking || !apiKey.trim()}
                 >
                   {apiChecking ? (
-                    <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 me-1.5 animate-spin" />
                   ) : (
-                    <Cloud className="w-3.5 h-3.5 mr-1.5" />
+                    <Cloud className="w-3.5 h-3.5 me-1.5" />
                   )}
                   {t("transcribe.testApi")}
                 </Button>
                 {apiCheckSuccess && (
                   <Badge variant="success">
-                    <CheckCircle2 className="w-3 h-3 mr-1" />
+                    <CheckCircle2 className="w-3 h-3 me-1" />
                     {t("transcribe.apiOk")}
                   </Badge>
                 )}
@@ -922,12 +1259,12 @@ function TranscriptionSetupDialog({
 
               {/* Model list */}
               <ScrollArea className="max-h-auto">
-                <div className="space-y-2 pr-3">
+                <div className="space-y-2 pe-3">
                   {LOCAL_MODELS.map((model) => (
                     <button
                       key={model.id}
                       onClick={() => onLocalModelChange(model.id)}
-                      className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                      className={`w-full text-start p-3 rounded-lg border transition-colors ${
                         selectedLocalModel === model.id
                           ? "border-primary bg-primary/5 ring-1 ring-primary/30"
                           : "border-border hover:bg-accent/50"
@@ -947,7 +1284,10 @@ function TranscriptionSetupDialog({
                             </Badge>
                           </div>
                           <p className="text-[11px] text-muted-foreground mt-0.5">
-                            {model.description}
+                            {t(
+                              `transcribe.models.${model.id}`,
+                              model.description,
+                            )}
                           </p>
                           <div className="flex items-center gap-1 mt-1">
                             <Badge
@@ -960,7 +1300,9 @@ function TranscriptionSetupDialog({
                               variant="secondary"
                               className="text-[9px] px-1 py-0"
                             >
-                              {model.languages}
+                              {model.languages === "English-focused"
+                                ? t("transcribe.models.englishFocused")
+                                : t("transcribe.models.languages99")}
                             </Badge>
                           </div>
                         </div>
@@ -973,10 +1315,10 @@ function TranscriptionSetupDialog({
                             />
                           </div>
                           <div className="flex items-center gap-1.5">
-                            <Star className="w-3 h-3 text-blue-500" />
+                            <Star className="w-3 h-3 text-status-active" />
                             <RatingDots
                               value={model.quality}
-                              color="bg-blue-500"
+                              color="bg-status-active"
                             />
                           </div>
                         </div>
@@ -1025,7 +1367,7 @@ function TranscriptionSetupDialog({
             onClick={() => void onSave()}
             disabled={saving || apiChecking}
           >
-            {saving && <Loader2 className="w-4 h-4 mr-1.5 animate-spin" />}
+            {saving && <Loader2 className="w-4 h-4 me-1.5 animate-spin" />}
             {t("transcribe.saveAndContinue")}
           </Button>
         </DialogFooter>

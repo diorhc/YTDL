@@ -14,6 +14,11 @@ pub enum AppError {
     #[error("Download error: {0}")]
     Download(String),
 
+    /// The download was stopped on purpose (pause / cancel / delete).
+    /// Must never be reported to the user as a failure.
+    #[error("Download cancelled")]
+    Cancelled,
+
     #[error("yt-dlp error: {0}")]
     YtDlp(String),
 

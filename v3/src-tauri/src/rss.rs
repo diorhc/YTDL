@@ -120,6 +120,35 @@ pub struct RssItem {
     pub video_type: String,
 }
 
+/// Parse a feed's keyword filter. Accepts the stored JSON array (`["a","-b"]`)
+/// or a plain comma/newline separated string (`a, -b`).
+pub fn parse_keywords(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let list: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
+    } else {
+        trimmed.split([',', '\n']).map(|s| s.to_string()).collect()
+    };
+    list.into_iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty() && k != "-")
+        .collect()
+}
+
+/// Whether a video title passes the feed's keyword filter.
+/// - no keywords → everything matches
+/// - `-word` excludes titles containing it (always wins)
+/// - other words: at least one must appear in the title
+pub fn title_matches_keywords(title: &str, keywords: &[String]) -> bool {
+    let t = title.to_lowercase();
+    let (exclude, include): (Vec<&String>, Vec<&String>) =
+        keywords.iter().partition(|k| k.starts_with('-'));
+    if exclude.iter().any(|k| t.contains(&k[1..])) {
+        return false;
+    }
+    include.is_empty() || include.iter().any(|k| t.contains(k.as_str()))
+}
+
 fn uploads_playlist_id(channel_id: &str) -> Option<String> {
     if channel_id.starts_with("UC") && channel_id.len() > 2 {
         Some(format!("UU{}", &channel_id[2..]))
@@ -138,13 +167,33 @@ fn upload_date_to_iso(upload_date: &str) -> String {
     upload_date.to_string()
 }
 
-async fn run_ytdlp_json(ytdlp: &str, target_url: &str, playlist_end: &str) -> AppResult<serde_json::Value> {
-    // On Android, yt-dlp can only run inside Termux via RUN_COMMAND Intent.
+async fn run_ytdlp_json(
+    app: &AppHandle,
+    ytdlp: &str,
+    target_url: &str,
+    playlist_end: &str,
+) -> AppResult<serde_json::Value> {
+    // On Android: the embedded yt-dlp, Termux only if it failed to start.
     #[cfg(target_os = "android")]
     {
-        let _ = ytdlp; // Not used on Android — Termux has its own path
+        let _ = ytdlp;
+        if crate::android_ytdl::is_ready(app).await {
+            let args = [
+                "-J", "--flat-playlist", "--no-warnings", "--skip-download", "--ignore-errors",
+                "--playlist-end", playlist_end, target_url,
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            return crate::android_ytdl::json(app, "rss", args)
+                .await
+                .map_err(|e| AppError::Rss(e.to_string()));
+        }
         return run_ytdlp_json_termux(target_url, playlist_end).await;
     }
+
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
 
     #[cfg(not(target_os = "android"))]
     {
@@ -251,7 +300,7 @@ async fn fetch_youtube_uploads_items(app: &AppHandle, channel_id: &str) -> AppRe
     let mut short_ids = std::collections::HashSet::new();
     let mut all_items = Vec::new();
 
-    if let Ok(shorts_json) = run_ytdlp_json(&ytdlp, &shorts_url, limit).await {
+    if let Ok(shorts_json) = run_ytdlp_json(app, &ytdlp, &shorts_url, limit).await {
         if let Some(entries) = shorts_json["entries"].as_array() {
             for entry in entries {
                 let id = match entry["id"].as_str().or_else(|| entry["url"].as_str()) {
@@ -277,12 +326,12 @@ async fn fetch_youtube_uploads_items(app: &AppHandle, channel_id: &str) -> AppRe
         }
     }
 
-    let videos_json = match run_ytdlp_json(&ytdlp, &videos_url, limit).await {
+    let videos_json = match run_ytdlp_json(app, &ytdlp, &videos_url, limit).await {
         Ok(json) => Ok(json),
         Err(_) => {
             if let Some(uploads_id) = uploads_playlist_id(channel_id) {
                 let playlist_url = format!("https://www.youtube.com/playlist?list={}", uploads_id);
-                run_ytdlp_json(&ytdlp, &playlist_url, limit).await
+                run_ytdlp_json(app, &ytdlp, &playlist_url, limit).await
             } else {
                 Err(AppError::Rss("No uploads playlist fallback available".to_string()))
             }
@@ -523,7 +572,7 @@ async fn fetch_youtube_channel_avatar_via_ytdlp(app: &AppHandle, channel_id: &st
     let ytdlp = download::get_ytdlp_path(app);
     let videos_url = format!("https://www.youtube.com/channel/{}/videos", channel_id);
 
-    let json = run_ytdlp_json(&ytdlp, &videos_url, "1").await.ok()?;
+    let json = run_ytdlp_json(app, &ytdlp, &videos_url, "1").await.ok()?;
 
     if let Some(url) = json["channel_thumbnail"].as_str() {
         return Some(url.to_string());
@@ -698,4 +747,29 @@ fn parse_atom_feed(xml: &str) -> AppResult<(String, Vec<RssItem>)> {
     }
 
     Ok((feed_title, items))
+}
+
+#[cfg(test)]
+mod keyword_tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_and_comma_lists() {
+        assert_eq!(parse_keywords("[\"Rust\", \" -Shorts \"]"), vec!["rust", "-shorts"]);
+        assert_eq!(parse_keywords("rust, tauri ,,-live"), vec!["rust", "tauri", "-live"]);
+        assert!(parse_keywords("[]").is_empty());
+        assert!(parse_keywords("").is_empty());
+    }
+
+    #[test]
+    fn include_and_exclude_rules() {
+        let k = parse_keywords("rust, tauri, -live");
+        assert!(title_matches_keywords("Learning Rust in 2026", &k));
+        assert!(!title_matches_keywords("Rust LIVE stream", &k));
+        assert!(!title_matches_keywords("Cooking pasta", &k));
+        assert!(title_matches_keywords("anything", &[]));
+        let only_exclude = parse_keywords("-shorts");
+        assert!(title_matches_keywords("Full episode", &only_exclude));
+        assert!(!title_matches_keywords("Funny #Shorts", &only_exclude));
+    }
 }

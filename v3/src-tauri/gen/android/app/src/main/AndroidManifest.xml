@@ -27,6 +27,10 @@
     <!-- Notification permission for Android 13+ (download progress, RSS alerts) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Downloads keep running in the background (DownloadService) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
     <!-- Package visibility: declare Termux so we can query its installation
          status and start its RunCommandService on Android 11+ (API 30+).
          Without this, PackageManager.getPackageInfo("com.termux") returns
@@ -43,6 +47,7 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.ytdl"
         android:requestLegacyExternalStorage="true"
+        android:extractNativeLibs="true"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
@@ -56,7 +61,18 @@
                 <!-- AndroidTV support -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- "Share → YTDL" from YouTube and other apps (link arrives as text) -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
+
+        <service
+          android:name=".DownloadService"
+          android:exported="false"
+          android:foregroundServiceType="dataSync" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

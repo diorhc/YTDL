@@ -1,0 +1,9 @@
+<resources>
+    <string name="downloads_channel">Загрузки</string>
+    <plurals name="downloads_active">
+        <item quantity="one">Скачивается %d видео</item>
+        <item quantity="few">Скачиваются %d видео</item>
+        <item quantity="many">Скачиваются %d видео</item>
+        <item quantity="other">Скачиваются %d видео</item>
+    </plurals>
+</resources>

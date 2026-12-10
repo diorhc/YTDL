@@ -3,6 +3,18 @@ use std::path::Path;
 
 use crate::error::AppResult;
 
+/// Minimal view of a download row used by resume / retry / delete.
+#[derive(Debug, Clone)]
+pub struct DownloadCore {
+    pub url: String,
+    pub format_id: String,
+    pub status: String,
+    pub file_path: String,
+    pub title: String,
+    /// JSON-encoded `download::DownloadOptions` ('' = defaults)
+    pub options: String,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -107,7 +119,7 @@ impl Database {
 
             -- Default settings
             INSERT OR IGNORE INTO settings (key, value) VALUES ('theme', 'system');
-            INSERT OR IGNORE INTO settings (key, value) VALUES ('language', 'en');
+            INSERT OR IGNORE INTO settings (key, value) VALUES ('language', 'system');
             INSERT OR IGNORE INTO settings (key, value) VALUES ('notifications', 'true');
             INSERT OR IGNORE INTO settings (key, value) VALUES ('close_to_tray', 'false');
             INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_launch', 'false');
@@ -143,6 +155,66 @@ impl Database {
             let _ = self.conn.execute(
                 "ALTER TABLE downloads ADD COLUMN source TEXT DEFAULT 'single'", []);
             self.set_schema_version(2);
+        }
+
+        if current_version < 3 {
+            // Migration 3: per-download options (trim range, playlist folder…)
+            // as JSON, so resume/retry reproduce the original request.
+            let _ = self.conn.execute(
+                "ALTER TABLE downloads ADD COLUMN options TEXT DEFAULT ''", []);
+            self.set_schema_version(3);
+        }
+
+        if current_version < 4 {
+            // Migration 4: the UI now follows the OS language. Older builds
+            // seeded 'en' as a fixed default, so move those to 'system';
+            // anyone who picked Russian keeps it.
+            let _ = self.conn.execute(
+                "UPDATE settings SET value = 'system' WHERE key = 'language' AND value = 'en'", []);
+            self.set_schema_version(4);
+        }
+
+        if current_version < 5 {
+            // Migration 5: timed segments (JSON) so transcripts export as
+            // SRT/VTT subtitles. Empty for old rows and text-only engines.
+            let _ = self.conn.execute(
+                "ALTER TABLE transcripts ADD COLUMN segments TEXT DEFAULT ''", []);
+            self.set_schema_version(5);
+        }
+
+        if current_version < 6 {
+            // Migration 6: download archive (what was downloaded, by video
+            // identity), so playlists and RSS skip it even after history is cleared.
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS download_archive (
+                    video_key TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT DEFAULT '',
+                    file_path TEXT DEFAULT '',
+                    created_at TEXT DEFAULT (datetime('now'))
+                )",
+            )?;
+            let done: Vec<(String, String, String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT url, COALESCE(title, ''), COALESCE(file_path, ''), COALESCE(options, '')
+                     FROM downloads WHERE status = 'completed'",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for (url, title, path, options) in done {
+                if crate::download::DownloadOptions::from_json(&options).section.is_none() {
+                    let _ = self.archive_add(&url, &title, &path);
+                }
+            }
+            self.set_schema_version(6);
+        }
+
+        if current_version < 7 {
+            // Migration 7: per-feed "record live streams" switch.
+            let _ = self.conn.execute(
+                "ALTER TABLE feeds ADD COLUMN watch_live INTEGER NOT NULL DEFAULT 0", []);
+            self.set_schema_version(7);
         }
 
         // Indexes (idempotent — CREATE IF NOT EXISTS)
@@ -239,7 +311,56 @@ impl Database {
             "UPDATE downloads SET status = 'completed', progress = 100.0, file_path = ?2, file_size = ?3, updated_at = datetime('now') WHERE id = ?1",
             params![id, file_path, file_size],
         )?;
+        // Remember the whole video in the archive (a trimmed clip doesn't count).
+        let row: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT url, COALESCE(title, ''), COALESCE(options, '') FROM downloads WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((url, title, options)) = row {
+            if crate::download::DownloadOptions::from_json(&options).section.is_none() {
+                let _ = self.archive_add(&url, &title, file_path);
+            }
+        }
         Ok(())
+    }
+
+    // --- Download archive ---
+
+    pub fn archive_add(&self, url: &str, title: &str, file_path: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO download_archive (video_key, url, title, file_path) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(video_key) DO UPDATE SET title = excluded.title, file_path = excluded.file_path",
+            params![crate::archive::video_key(url), url, title, file_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn archive_contains(&self, url: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM download_archive WHERE video_key = ?1",
+                params![crate::archive::video_key(url)],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    pub fn archive_count(&self) -> AppResult<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM download_archive", [], |r| r.get(0))?)
+    }
+
+    pub fn archive_clear(&self) -> AppResult<()> {
+        self.conn.execute("DELETE FROM download_archive", [])?;
+        Ok(())
+    }
+
+    /// Skip videos already downloaded? On unless the user turned it off.
+    pub fn skip_downloaded(&self) -> bool {
+        self.get_setting("skip_downloaded").ok().flatten().as_deref() != Some("false")
     }
 
     pub fn update_download_error(&self, id: &str, error: &str) -> AppResult<()> {
@@ -268,6 +389,75 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_download_options(&self, id: &str, options_json: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE downloads SET options = ?2 WHERE id = ?1",
+            params![id, options_json],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the format the user picked so resume/retry/duplicate checks use it.
+    pub fn update_download_format(&self, id: &str, format_id: &str, format_label: &str) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE downloads SET format_id = ?2, format_label = ?3 WHERE id = ?1",
+            params![id, format_id, format_label],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch the fields needed to restart / delete one download.
+    pub fn get_download_core(&self, id: &str) -> AppResult<Option<DownloadCore>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, COALESCE(format_id, ''), status, COALESCE(file_path, ''), title, COALESCE(options, '') FROM downloads WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![id], |r| {
+                Ok(DownloadCore {
+                    url: r.get(0)?,
+                    format_id: r.get(1)?,
+                    status: r.get(2)?,
+                    file_path: r.get(3)?,
+                    title: r.get(4)?,
+                    options: r.get(5)?,
+                })
+            })
+            .ok();
+        Ok(row)
+    }
+
+    pub fn get_download_status(&self, id: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT status FROM downloads WHERE id = ?1", params![id], |r| r.get(0))
+            .ok()
+    }
+
+    /// Downloads that were running when the app quit can never report back.
+    /// Mark them paused on startup so the user can resume them.
+    /// Marks downloads that were running when the app quit as paused and
+    /// returns their ids (highest priority, then oldest first), so they can
+    /// be queued again.
+    pub fn reset_interrupted_downloads(&self) -> AppResult<Vec<String>> {
+        const INTERRUPTED: &str =
+            "status IN ('downloading', 'queued', 'merging', 'pending', 'retrying', 'waiting', 'recording')";
+        let ids = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT id FROM downloads WHERE {} ORDER BY priority DESC, created_at ASC",
+                INTERRUPTED
+            ))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        self.conn.execute(
+            &format!(
+                "UPDATE downloads SET status = 'paused', speed = '', eta = '', updated_at = datetime('now') WHERE {}",
+                INTERRUPTED
+            ),
+            [],
+        )?;
+        Ok(ids)
+    }
+
     pub fn update_download_priority(&self, id: &str, priority: i32) -> AppResult<()> {
         self.conn.execute(
             "UPDATE downloads SET priority = ?2, updated_at = datetime('now') WHERE id = ?1",
@@ -289,6 +479,12 @@ impl Database {
             "SELECT id, url, title, thumbnail, status, progress, speed, eta, file_path, file_size, format_id, format_label, error, priority, created_at, updated_at, COALESCE(source, 'single') FROM downloads ORDER BY priority DESC, created_at DESC"
         )?;
         let rows = stmt.query_map([], |row| {
+            let error: String = row.get(12)?;
+            let error_code = if error.is_empty() {
+                ""
+            } else {
+                crate::download::classify_download_error(&error)
+            };
             Ok(serde_json::json!({
                 "id": row.get::<_, String>(0)?,
                 "url": row.get::<_, String>(1)?,
@@ -303,6 +499,7 @@ impl Database {
                 "formatId": row.get::<_, String>(10)?,
                 "formatLabel": row.get::<_, String>(11)?,
                 "error": row.get::<_, String>(12)?,
+                "errorCode": error_code,
                 "priority": row.get::<_, i32>(13).unwrap_or(0),
                 "createdAt": row.get::<_, String>(14)?,
                 "updatedAt": row.get::<_, String>(15)?,
@@ -321,7 +518,7 @@ impl Database {
     /// This is O(1) via SQL instead of loading all rows (Issue #15).
     pub fn download_exists_by_url(&self, url: &str, format_id: &str) -> AppResult<Option<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT status FROM downloads WHERE url = ?1 AND COALESCE(format_id, '') = ?2 AND status IN ('completed', 'downloading', 'queued') LIMIT 1"
+            "SELECT status FROM downloads WHERE url = ?1 AND COALESCE(format_id, '') = ?2 AND status IN ('completed', 'downloading', 'queued', 'merging', 'recording', 'waiting', 'retrying') LIMIT 1"
         )?;
         let result = stmt.query_row(params![url, format_id], |row| row.get::<_, String>(0)).ok();
         Ok(result)
@@ -399,7 +596,7 @@ impl Database {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, channel_name, thumbnail, auto_download, keywords, last_checked, created_at FROM feeds ORDER BY created_at DESC"
+            "SELECT id, url, title, channel_name, thumbnail, auto_download, keywords, last_checked, created_at, COALESCE(watch_live, 0) FROM feeds ORDER BY created_at DESC"
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -412,6 +609,7 @@ impl Database {
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, i64>(9).unwrap_or(0) != 0,
             ))
         })?;
         let mut result = Vec::new();
@@ -426,6 +624,7 @@ impl Database {
                 keywords,
                 last_checked,
                 created_at,
+                watch_live,
             ) = row?;
             let items = items_map.remove(&id).unwrap_or_default();
             result.push(serde_json::json!({
@@ -438,10 +637,28 @@ impl Database {
                 "keywords": keywords,
                 "lastChecked": last_checked,
                 "createdAt": created_at,
+                "watchLive": watch_live,
                 "items": items,
             }));
         }
         Ok(result)
+    }
+
+    pub fn set_feed_watch_live(&self, id: &str, on: bool) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE feeds SET watch_live = ?2 WHERE id = ?1",
+            params![id, on as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Feeds whose live streams are recorded: (feed url, channel name).
+    pub fn live_watch_feeds(&self) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, COALESCE(NULLIF(channel_name, ''), title) FROM feeds WHERE watch_live = 1",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.filter_map(Result::ok).collect())
     }
 
     pub fn delete_feed(&self, id: &str) -> AppResult<()> {
@@ -681,7 +898,7 @@ impl Database {
 
     pub fn get_transcripts(&self) -> AppResult<Vec<serde_json::Value>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, source, title, language, text, status, progress, duration_secs, error, created_at FROM transcripts ORDER BY created_at DESC"
+            "SELECT id, source, title, language, text, status, progress, duration_secs, error, created_at, COALESCE(segments, '') != '' FROM transcripts ORDER BY created_at DESC"
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(serde_json::json!({
@@ -695,6 +912,7 @@ impl Database {
                 "durationSecs": row.get::<_, i64>(7)?,
                 "error": row.get::<_, String>(8)?,
                 "createdAt": row.get::<_, String>(9)?,
+                "hasSegments": row.get::<_, bool>(10)?,
             }))
         })?;
         let mut result = Vec::new();
@@ -717,12 +935,37 @@ impl Database {
         id: &str,
         text: &str,
         language: &str,
+        segments_json: &str,
     ) -> AppResult<()> {
         self.conn.execute(
-            "UPDATE transcripts SET status = 'completed', progress = 100.0, text = ?2, language = ?3 WHERE id = ?1",
-            params![id, text, language],
+            "UPDATE transcripts SET status = 'completed', progress = 100.0, text = ?2, language = ?3, segments = ?4 WHERE id = ?1",
+            params![id, text, language, segments_json],
         )?;
         Ok(())
+    }
+
+    /// (source, title, text, segments JSON) of one transcript.
+    /// Language code of a transcript ("ru", "pt-br"…), if known.
+    pub fn get_transcript_language(&self, id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT COALESCE(language, '') FROM transcripts WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .filter(|l| !l.trim().is_empty())
+    }
+
+    pub fn get_transcript_content(&self, id: &str) -> AppResult<Option<(String, String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source, title, COALESCE(text, ''), COALESCE(segments, '') FROM transcripts WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        Ok(match rows.next()? {
+            Some(r) => Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            None => None,
+        })
     }
 
     pub fn update_transcript_error(&self, id: &str, error: &str) -> AppResult<()> {
@@ -808,5 +1051,56 @@ impl Database {
         self.conn
             .execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_db_migrates_and_round_trips_options() {
+        let path = std::env::temp_dir().join(format!("ytdl-mig-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path).unwrap();
+        db.migrate().unwrap();
+        // Running migrations twice must be harmless.
+        db.migrate().unwrap();
+
+        db.insert_download_with_source("d1", "https://example.com/v", "T", "", "rss").unwrap();
+        db.update_download_options("d1", r#"{"section":"1:00-2:00"}"#).unwrap();
+        let core = db.get_download_core("d1").unwrap().unwrap();
+        assert_eq!(core.options, r#"{"section":"1:00-2:00"}"#);
+
+        // Interrupted downloads are reset to paused on startup.
+        db.update_download_status("d1", "downloading").unwrap();
+        assert_eq!(db.reset_interrupted_downloads().unwrap(), vec!["d1".to_string()]);
+        assert_eq!(db.get_download_status("d1").as_deref(), Some("paused"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn archive_remembers_videos_after_history_is_cleared() {
+        let path = std::env::temp_dir().join(format!("ytdl-arch-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path).unwrap();
+        db.migrate().unwrap();
+
+        db.insert_download_with_source("a", "https://youtu.be/dQw4w9WgXcQ", "Song", "", "single").unwrap();
+        db.update_download_complete("a", "/music/song.mp4", 10).unwrap();
+        // A trimmed clip is not the whole video.
+        db.insert_download_with_source("b", "https://vimeo.com/1", "Clip", "", "single").unwrap();
+        db.update_download_options("b", r#"{"section":"0:10-0:20"}"#).unwrap();
+        db.update_download_complete("b", "/clip.mp4", 5).unwrap();
+
+        db.delete_download("a").unwrap();
+        assert!(db.archive_contains("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5"));
+        assert!(!db.archive_contains("https://vimeo.com/1"));
+        assert_eq!(db.archive_count().unwrap(), 1);
+        assert!(db.skip_downloaded());
+
+        db.archive_clear().unwrap();
+        assert!(!db.archive_contains("https://youtu.be/dQw4w9WgXcQ"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

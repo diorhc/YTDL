@@ -50,7 +50,7 @@ export class ErrorBoundary extends Component<Props, State> {
           )}
           <div className="flex gap-2 mt-6">
             <Button variant="outline" onClick={this.handleReset}>
-              <RefreshCw className="w-4 h-4 mr-2" />
+              <RefreshCw className="w-4 h-4 me-2" />
               {i18n.t("error.tryAgain")}
             </Button>
             <Button onClick={this.handleReload}>

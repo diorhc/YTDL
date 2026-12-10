@@ -1,6 +1,12 @@
 pub mod commands;
+pub mod archive;
+pub mod cookies;
+pub mod applog;
 pub mod db;
+pub mod diagnostics;
+pub mod deeplink;
 pub mod download;
+pub mod embed;
 pub mod error;
 pub mod playlist_commands;
 pub mod rss;
@@ -9,8 +15,17 @@ pub mod settings;
 pub mod transcription_commands;
 pub mod tool_install_commands;
 pub mod android_commands;
+pub mod desktop_shell;
+pub mod shell_strings;
+pub mod remote;
+pub mod subtitles;
+pub mod translate;
+pub mod offline_translate;
+pub mod live_watch;
 #[cfg(target_os = "android")]
 pub mod android_bridge;
+#[cfg(target_os = "android")]
+pub mod android_ytdl;
 
 use std::collections::HashMap;
 use tauri::Manager;
@@ -20,21 +35,32 @@ pub fn run() {
     // Initialize logging backend.
     // On Android: android_logger sends log::* output to logcat.
     // On desktop: env_logger sends log::* output to stderr.
-    #[cfg(target_os = "android")]
-    {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Debug)
-                .with_tag("YTDL-Rust"),
-        );
-        log::info!("[YTDL] Android logger initialized — Rust logs now visible in logcat");
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = env_logger::try_init();
-    }
+    // stderr (desktop) / logcat (Android), plus recent lines in memory for
+    // the diagnostics report.
+    applog::init();
 
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // Only one instance may run: two processes on the same SQLite database
+    // can hide each other's WAL writes (seen in testing: downloads finished in
+    // one instance were invisible to the other). A second launch just focuses
+    // the existing window. Must be the first plugin registered.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+
+    // ytdl:// links (YouTube+ "by YTDL"). Registered right after
+    // single-instance so a link that starts a second process reaches this one.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_deep_link::init());
+
+    let builder = builder
+        .manage(deeplink::PendingLink::default())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -44,14 +70,25 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ));
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    // Embedded yt-dlp (youtubedl-android) — replaces the Termux bridge.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android_ytdl::init());
+    #[cfg(target_os = "ios")]
     let builder = builder;
 
     builder
         .setup(|app| {
             log::info!("[YTDL] setup() starting...");
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            deeplink::init(app);
 
             let app_data = app
                 .path()
@@ -91,6 +128,37 @@ pub fn run() {
             })?;
             log::info!("[YTDL] Database ready");
 
+            // Downloads that were running when the app quit can't report back:
+            // they become paused, and (setting "resume_on_start", on by default)
+            // go back into the queue once the app is up. yt-dlp --continue picks
+            // up the partial files.
+            let interrupted = match database.reset_interrupted_downloads() {
+                Ok(ids) => {
+                    if !ids.is_empty() {
+                        log::info!("[YTDL] {} downloads were interrupted", ids.len());
+                    }
+                    ids
+                }
+                Err(e) => {
+                    log::warn!("[YTDL] Failed to reset interrupted downloads: {}", e);
+                    Vec::new()
+                }
+            };
+            let resume_on_start = database
+                .get_setting("resume_on_start")
+                .ok()
+                .flatten()
+                .map(|v| v != "false")
+                .unwrap_or(true);
+
+            // Persisted RSS interval (minutes). Defaults to 60.
+            let rss_interval: u64 = database
+                .get_setting("rss_check_interval")
+                .ok()
+                .flatten()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(60);
+
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 // On Android, Termux downloads to shared storage (/sdcard/Download/YTDL).
@@ -128,6 +196,9 @@ pub fn run() {
                 }
             }
 
+            // Tools folder goes first on PATH for yt-dlp (finds bundled Deno/ffmpeg).
+            download::set_tools_dir(download::get_binary_dir(app.handle()));
+
             app.manage(std::sync::Arc::new(std::sync::Mutex::new(database)));
 
             // Initialize download manager
@@ -145,20 +216,55 @@ pub fn run() {
                 >,
             > = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
             app.manage(transcription_jobs);
+            app.manage(remote::RemoteHandle::default());
+
+            if resume_on_start && !interrupted.is_empty() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    // Let the window load first so the queue shows up live.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let n = commands::resume_ids(&handle, interrupted).await;
+                    log::info!("[YTDL] Resumed {} interrupted downloads", n);
+                });
+            }
+
+            // Notice sleep/wake so silent downloads restart quickly after it.
+            tauri::async_runtime::spawn(download::watch_for_sleep());
+            // Record watched channels when they go live.
+            tauri::async_runtime::spawn(live_watch::run(app.handle().clone()));
 
             // Start RSS scheduler in background
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let scheduler = app_handle.state::<std::sync::Arc<tokio::sync::Mutex<rss_scheduler::RssScheduler>>>();
                 let scheduler = scheduler.lock().await;
+                scheduler.set_interval(rss_interval).await;
                 scheduler.start(app_handle.clone()).await;
             });
+
+            #[cfg(desktop)]
+            if let Err(e) = desktop_shell::setup_tray(app.handle()) {
+                log::warn!("[YTDL] Tray icon unavailable: {}", e);
+            }
 
             log::info!("YTDL v{} started", env!("CARGO_PKG_VERSION"));
             Ok(())
         })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            desktop_shell::handle_window_event(window, event);
+            #[cfg(not(desktop))]
+            let _ = (window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_video_info,
+            cookies::detect_browsers,
+            commands::archive_count,
+            commands::archive_clear,
+            cookies::validate_cookies_file,
+            remote::remote_start,
+            remote::remote_stop,
+            remote::remote_reset,
             playlist_commands::get_playlist_info,
             commands::start_download,
             playlist_commands::start_playlist_download,
@@ -177,6 +283,16 @@ pub fn run() {
             commands::check_feed,
             transcription_commands::start_transcription,
             transcription_commands::get_transcripts,
+            transcription_commands::export_transcript,
+            translate::translate_transcript,
+            commands::set_feed_watch_live,
+            translate::offline_translation_progress,
+            translate::finish_offline_translation,
+            offline_translate::translation_model_file,
+            offline_translate::offline_translation_languages,
+            offline_translate::offline_models_size,
+            offline_translate::clear_offline_models,
+            transcription_commands::save_subtitles_next_to_source,
             transcription_commands::delete_transcript,
             transcription_commands::check_openai_transcription_api,
             transcription_commands::install_local_transcription,
@@ -191,10 +307,17 @@ pub fn run() {
             tool_install_commands::check_ffmpeg_update,
             tool_install_commands::update_ffmpeg,
             commands::get_platform,
+            commands::take_shared_url,
+            diagnostics::run_diagnostics,
+            remote::remote_file_link,
+            embed::embed_transcript,
+            diagnostics::save_diagnostics_report,
+            shell_strings::set_shell_strings,
             tool_install_commands::get_app_version,
             tool_install_commands::get_binary_info,
             commands::open_external,
             commands::open_path,
+            commands::reveal_path,
             // RSS Scheduler
             commands::set_rss_check_interval,
             commands::get_rss_check_interval,
@@ -218,6 +341,8 @@ pub fn run() {
             android_commands::termux_download,
             android_commands::request_storage_permission,
             tool_install_commands::probe_ytdlp,
+            tool_install_commands::check_deno,
+            tool_install_commands::install_deno,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|e| {

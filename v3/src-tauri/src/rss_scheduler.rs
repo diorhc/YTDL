@@ -19,6 +19,12 @@ pub struct RssScheduler {
     abort_handle: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
+impl Default for RssScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RssScheduler {
     pub fn new() -> Self {
         Self {
@@ -131,6 +137,18 @@ async fn check_all_feeds(app: &AppHandle) -> Result<(), String> {
     };
 
     let mut new_items_count = 0;
+    let mut auto_queued = 0usize;
+    let mut fresh_items: Vec<rss::RssItem> = Vec::new();
+    /// Safety cap so a feed glitch can't queue hundreds of videos at once.
+    const MAX_AUTO_PER_CHECK: usize = 10;
+    let global_auto = {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .get_setting("rss_auto_download")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+    };
 
     for feed in feeds {
         let feed_id = feed["id"].as_str().unwrap_or_default().to_string();
@@ -178,28 +196,62 @@ async fn check_all_feeds(app: &AppHandle) -> Result<(), String> {
                     &item.video_type,
                 ).is_ok() && !already_exists {
                     new_items_count += 1;
+                    fresh_items.push(item.clone());
                 }
             }
         }
 
+        // Auto-download: global switch OR the feed's own toggle, filtered by
+        // the feed's keywords. Only items that are NEW in this check, so
+        // enabling it never downloads a channel's whole back catalogue.
+        let feed_auto = feed["autoDownload"].as_bool().unwrap_or(false);
+        if (global_auto || feed_auto) && !fresh_items.is_empty() {
+            let keywords = rss::parse_keywords(feed["keywords"].as_str().unwrap_or(""));
+            for item in fresh_items.drain(..) {
+                if auto_queued >= MAX_AUTO_PER_CHECK {
+                    log::warn!("[RssScheduler] auto-download limit reached for this check");
+                    break;
+                }
+                if !rss::title_matches_keywords(&item.title, &keywords) {
+                    continue;
+                }
+                match crate::commands::queue_feed_item(app, &item).await {
+                    Ok(true) => auto_queued += 1,
+                    Ok(false) => {}
+                    Err(e) => log::warn!("[RssScheduler] auto-download failed for {}: {}", item.url, e),
+                }
+            }
+        }
+        fresh_items.clear();
+
         log::info!("Checked RSS feed: {} - {} items", feed_title, items.len());
+    }
+
+    if auto_queued > 0 {
+        log::info!("[RssScheduler] auto-queued {} new videos", auto_queued);
     }
 
     if new_items_count > 0 {
         let _ = app.emit("rss-updated", serde_json::json!({
-            "newItems": new_items_count
+            "newItems": new_items_count,
+            "autoQueued": auto_queued,
         }));
 
         if let Ok(db_lock) = db.lock() {
-            if let Ok(Some(notifications)) = db_lock.get_setting("notifications") {
-                if notifications == "true" {
-                    #[cfg(desktop)]
+            // Dedicated RSS toggle; defaults to on like the settings page.
+            let rss_notifications = db_lock
+                .get_setting("rss_notifications")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "true".to_string());
+            {
+                if rss_notifications != "false" {
                     {
                         use tauri_plugin_notification::NotificationExt;
                         let _ = app.notification()
                             .builder()
-                            .title("New Videos Available")
-                            .body(&format!("{} new videos from your subscriptions", new_items_count))
+                            .title(crate::shell_strings::get("shell.newVideosTitle"))
+                            .body(crate::shell_strings::get_count("shell.newVideosBody", new_items_count))
                             .show();
                     }
                 }

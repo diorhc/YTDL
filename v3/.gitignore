@@ -55,3 +55,6 @@ storybook-static/
 .tauri-keys
 *.tauri-keys
 !*.tauri-keys.pub
+
+# Copied from node_modules by scripts/copy-bergamot.mjs
+public/bergamot/

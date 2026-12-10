@@ -3,6 +3,9 @@ import { useCallback, useEffect, useRef } from "react";
 import { commands, type RssFeed } from "@/lib/tauri";
 import { feedsAtom, feedsLoadingAtom } from "@/store/atoms";
 import { toast } from "sonner";
+import i18n from "@/i18n";
+
+const t = i18n.t.bind(i18n);
 
 export function useRss() {
   const [feeds, setFeeds] = useAtom(feedsAtom);
@@ -48,7 +51,7 @@ export function useRss() {
           } as RssFeed,
           ...prev,
         ]);
-        toast.success("Feed added successfully");
+        toast.success(t("messages.feedAdded"));
 
         // Run initial sync in background so adding a feed feels instant.
         void (async () => {
@@ -66,16 +69,16 @@ export function useRss() {
                   : f,
               ),
             );
-            toast.success(`Feed synced: ${items.length} items`);
+            toast.success(t("messages.feedSynced", { count: items.length }));
           } catch (err) {
-            toast.error(`Feed added, but sync failed: ${err}`);
+            toast.error(t("messages.feedSyncFailed", { error: String(err) }));
           } finally {
             // Refresh metadata (title/avatar/status) from DB.
             void loadFeeds();
           }
         })();
       } catch (err) {
-        toast.error(`Failed to add feed: ${err}`);
+        toast.error(t("messages.feedAddFailed", { error: String(err) }));
       }
     },
     [setFeeds, loadFeeds],
@@ -86,9 +89,9 @@ export function useRss() {
       try {
         await commands.removeFeed(id);
         setFeeds((prev) => prev.filter((f) => f.id !== id));
-        toast.success("Feed removed");
+        toast.success(t("messages.feedRemoved"));
       } catch (err) {
-        toast.error(`Failed to remove feed: ${err}`);
+        toast.error(t("messages.feedRemoveFailed", { error: String(err) }));
       }
     },
     [setFeeds],
@@ -97,7 +100,7 @@ export function useRss() {
   const checkFeed = useCallback(
     async (id: string) => {
       try {
-        toast.info("Checking feed...");
+        toast.info(t("messages.checkingFeed"));
         const items = await commands.checkFeed(id);
         setFeeds((prev) =>
           prev.map((f) =>
@@ -113,9 +116,9 @@ export function useRss() {
 
         // Keep DB and UI in sync in background.
         void loadFeeds();
-        toast.success(`Feed updated: ${items.length} items`);
+        toast.success(t("messages.feedUpdated", { count: items.length }));
       } catch (err) {
-        toast.error(`Failed to check feed: ${err}`);
+        toast.error(t("messages.feedCheckFailed", { error: String(err) }));
       }
     },
     [setFeeds, loadFeeds],

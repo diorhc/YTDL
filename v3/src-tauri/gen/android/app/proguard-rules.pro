@@ -53,3 +53,11 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+# YTDL: Tauri loads YtdlPlugin and its @Command methods by reflection.
+-keep class com.ytdl.desktop.YtdlPlugin { *; }
+-keep class com.ytdl.desktop.YtdlPlugin$* { *; }
+# youtubedl-android (embedded yt-dlp/Python/ffmpeg) uses reflection + Jackson.
+-keep class com.yausername.** { *; }
+-keep class org.apache.commons.compress.** { *; }
+-dontwarn org.apache.commons.compress.**
+-dontwarn com.yausername.**

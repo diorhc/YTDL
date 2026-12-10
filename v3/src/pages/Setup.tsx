@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Copy,
   Check,
+  AlertCircle,
 } from "lucide-react";
 import { commands } from "@/lib/tauri";
 import { platformAtom } from "@/store/atoms";
@@ -19,8 +20,10 @@ import { listen } from "@tauri-apps/api/event";
 
 interface ComponentStatus {
   name: string;
-  key: "ytdlp" | "ffmpeg";
+  key: "ytdlp" | "ffmpeg" | "deno";
   description: string;
+  /** Recommended, but the app works without it (shown in amber, not red). */
+  optional?: boolean;
   installed: boolean | null;
   installing: boolean;
   progress: number;
@@ -42,6 +45,7 @@ interface AndroidInfo {
 }
 
 function CopyButton({ text }: { text: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
     try {
@@ -55,7 +59,7 @@ function CopyButton({ text }: { text: string }) {
   return (
     <button
       onClick={handleCopy}
-      title="Copy to clipboard"
+      title={t("messages.copy")}
       className="flex-shrink-0 p-1.5 rounded hover:bg-muted transition-colors text-muted-foreground hover:text-foreground"
     >
       {copied ? (
@@ -110,11 +114,24 @@ export function SetupPage({ onComplete }: SetupPageProps) {
       installing: false,
       progress: 0,
     },
+    {
+      name: "Deno",
+      key: "deno",
+      description: "denoDesc",
+      optional: true,
+      installed: null,
+      installing: false,
+      progress: 0,
+    },
   ]);
 
-  const allReady = components.every((c) => c.installed === true);
+  const allReady = components.every((c) => c.optional || c.installed === true);
   const anyMissing = components.some((c) => c.installed === false);
   const isAndroid = platform === "android";
+  // yt-dlp and ffmpeg are built into the Android app; Termux is then only
+  // needed for local (whisper) transcription.
+  const embeddedReady =
+    isAndroid && components.find((c) => c.key === "ytdlp")?.installed === true;
 
   const termuxAllInOneCommand =
     "pkg update -y && pkg upgrade -y && pkg install -y python ffmpeg && pip install -U yt-dlp && echo 'allow-external-apps=true' >> ~/.termux/termux.properties && echo '=== Done! Restart Termux and re-open YTDL ==='";
@@ -123,9 +140,10 @@ export function SetupPage({ onComplete }: SetupPageProps) {
   const checkComponents = useCallback(async () => {
     setChecking(true);
     try {
-      const [ytdlpOk, ffmpegOk] = await Promise.all([
+      const [ytdlpOk, ffmpegOk, denoVersion] = await Promise.all([
         commands.checkYtdlp(),
         commands.checkFfmpeg(),
+        commands.checkDeno().catch(() => null),
       ]);
       setComponents((prev) =>
         prev.map((c) => ({
@@ -135,7 +153,9 @@ export function SetupPage({ onComplete }: SetupPageProps) {
               ? ytdlpOk
               : c.key === "ffmpeg"
                 ? ffmpegOk
-                : c.installed,
+                : c.key === "deno"
+                  ? denoVersion !== null
+                  : c.installed,
         })),
       );
     } catch (err) {
@@ -184,7 +204,8 @@ export function SetupPage({ onComplete }: SetupPageProps) {
         prev.map((c) => {
           if (
             (tool === "yt-dlp" && c.key === "ytdlp") ||
-            (tool === "ffmpeg" && c.key === "ffmpeg")
+            (tool === "ffmpeg" && c.key === "ffmpeg") ||
+            (tool === "deno" && c.key === "deno")
           ) {
             return {
               ...c,
@@ -203,7 +224,7 @@ export function SetupPage({ onComplete }: SetupPageProps) {
     };
   }, []);
 
-  const installComponent = async (key: "ytdlp" | "ffmpeg") => {
+  const installComponent = async (key: ComponentStatus["key"]) => {
     setComponents((prev) =>
       prev.map((c) =>
         c.key === key
@@ -215,8 +236,10 @@ export function SetupPage({ onComplete }: SetupPageProps) {
     try {
       if (key === "ytdlp") {
         await commands.installYtdlp();
-      } else {
+      } else if (key === "ffmpeg") {
         await commands.installFfmpeg();
+      } else {
+        await commands.installDeno();
       }
       setComponents((prev) =>
         prev.map((c) =>
@@ -272,29 +295,37 @@ export function SetupPage({ onComplete }: SetupPageProps) {
           <div className="rounded-xl border border-border/50 bg-card p-4 space-y-3">
             <div>
               <p className="text-sm font-semibold">
-                {t("setup.androidSetupTitle")}
+                {embeddedReady
+                  ? t("setup.androidReadyTitle")
+                  : t("setup.androidSetupTitle")}
               </p>
               <p className="text-xs text-muted-foreground mt-1">
-                {t("setup.termuxExplanation")}
+                {embeddedReady
+                  ? t("setup.termuxOptional")
+                  : t("setup.termuxExplanation")}
               </p>
             </div>
 
             {androidInfo && (
               <div className="rounded-md border border-border/40 bg-muted/40 p-3 space-y-1 text-xs">
-                <p>
-                  {t("setup.termuxInstalled")}{" "}
-                  {androidInfo.termuxInstalled ? "✓" : "✗"}
-                </p>
-                <p>
-                  {t("setup.termuxPermission")}{" "}
-                  {androidInfo.termuxHasPermission ? (
-                    <span className="text-green-500">✓</span>
-                  ) : (
-                    <span className="text-destructive">
-                      ✗ {t("setup.required")}
-                    </span>
-                  )}
-                </p>
+                {!embeddedReady && (
+                  <>
+                    <p>
+                      {t("setup.termuxInstalled")}{" "}
+                      {androidInfo.termuxInstalled ? "✓" : "✗"}
+                    </p>
+                    <p>
+                      {t("setup.termuxPermission")}{" "}
+                      {androidInfo.termuxHasPermission ? (
+                        <span className="text-green-500">✓</span>
+                      ) : (
+                        <span className="text-destructive">
+                          ✗ {t("setup.required")}
+                        </span>
+                      )}
+                    </p>
+                  </>
+                )}
                 <p>
                   {t("setup.storagePermission")}{" "}
                   {androidInfo.hasStoragePermission ? (
@@ -331,140 +362,162 @@ export function SetupPage({ onComplete }: SetupPageProps) {
               </div>
             )}
 
-            {/* Auto-install button */}
-            {androidInfo?.termuxInstalled && (
-              <Button
-                variant="default"
-                size="sm"
-                className="w-full"
-                disabled={setupLaunching}
-                onClick={async () => {
-                  setSetupLaunching(true);
-                  try {
-                    await commands.launchTermuxSetup();
-                  } catch {
-                    // Fallback: open Termux manually
-                    commands.openTermux().catch(() => {});
-                  } finally {
-                    setSetupLaunching(false);
-                  }
-                }}
-              >
-                {setupLaunching ? (
-                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                ) : (
-                  <Download className="w-4 h-4 mr-2" />
+            <details open={!embeddedReady}>
+              <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground">
+                {t("setup.termuxTools")}
+              </summary>
+              <div className="space-y-3 pt-3">
+                {/* Auto-install button */}
+                {androidInfo?.termuxInstalled && (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    className="w-full"
+                    disabled={setupLaunching}
+                    onClick={async () => {
+                      setSetupLaunching(true);
+                      try {
+                        await commands.launchTermuxSetup();
+                      } catch {
+                        // Fallback: open Termux manually
+                        commands.openTermux().catch(() => {});
+                      } finally {
+                        setSetupLaunching(false);
+                      }
+                    }}
+                  >
+                    {setupLaunching ? (
+                      <Loader2 className="w-4 h-4 me-2 animate-spin" />
+                    ) : (
+                      <Download className="w-4 h-4 me-2" />
+                    )}
+                    {t("setup.autoInstallTermux")}
+                  </Button>
                 )}
-                {t("setup.autoInstallTermux")}
-              </Button>
-            )}
 
-            <div className="border-t border-border/40 pt-3 mt-3">
-              <CommandBlock
-                label={t("setup.allInOne")}
-                command={termuxAllInOneCommand}
-              />
-            </div>
+                <div className="border-t border-border/40 pt-3 mt-3">
+                  <CommandBlock
+                    label={t("setup.allInOne")}
+                    command={termuxAllInOneCommand}
+                  />
+                </div>
 
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                className="flex-1"
-                onClick={() =>
-                  commands.openExternal(
-                    "https://f-droid.org/packages/com.termux/",
-                  )
-                }
-              >
-                {t("setup.openTermuxPage")}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                className="flex-1"
-                onClick={runProbe}
-              >
-                {t("setup.probeYtdlp")}
-              </Button>
-            </div>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-1"
+                    onClick={() =>
+                      commands.openExternal(
+                        "https://f-droid.org/packages/com.termux/",
+                      )
+                    }
+                  >
+                    {t("setup.openTermuxPage")}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-1"
+                    onClick={runProbe}
+                  >
+                    {t("setup.probeYtdlp")}
+                  </Button>
+                </div>
 
-            {probeResult && (
-              <div className="rounded-md border border-border/40 bg-muted/40 p-3 text-xs space-y-1">
-                <p>Strategy: {probeResult.strategy}</p>
-                <p>Works: {probeResult.works ? "✓" : "✗"}</p>
-                {probeResult.path && (
-                  <p className="break-all">Path: {probeResult.path}</p>
-                )}
-                {probeResult.version && <p>Version: {probeResult.version}</p>}
-                {probeResult.error && (
-                  <p className="text-destructive break-all">
-                    {probeResult.error}
-                  </p>
+                {probeResult && (
+                  <div className="rounded-md border border-border/40 bg-muted/40 p-3 text-xs space-y-1">
+                    <p>Strategy: {probeResult.strategy}</p>
+                    <p>Works: {probeResult.works ? "✓" : "✗"}</p>
+                    {probeResult.path && (
+                      <p className="break-all">Path: {probeResult.path}</p>
+                    )}
+                    {probeResult.version && (
+                      <p>Version: {probeResult.version}</p>
+                    )}
+                    {probeResult.error && (
+                      <p className="text-destructive break-all">
+                        {probeResult.error}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
-            )}
+            </details>
           </div>
         )}
 
         {/* Components list */}
         <div className="space-y-3">
-          {components.map((comp) => (
-            <div
-              key={comp.key}
-              className="flex items-center gap-4 p-4 rounded-xl border border-border/50 bg-card"
-            >
-              {/* Status icon */}
-              <div className="flex-shrink-0">
-                {checking ? (
-                  <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
-                ) : comp.installed ? (
-                  <CheckCircle2 className="w-5 h-5 text-green-500" />
-                ) : comp.installing ? (
-                  <Loader2 className="w-5 h-5 animate-spin text-primary" />
-                ) : (
-                  <XCircle className="w-5 h-5 text-destructive" />
-                )}
-              </div>
+          {components
+            .filter((comp) => !(isAndroid && comp.key === "deno"))
+            .map((comp) => (
+              <div
+                key={comp.key}
+                className="flex items-center gap-4 p-4 rounded-xl border border-border/50 bg-card"
+              >
+                {/* Status icon */}
+                <div className="flex-shrink-0">
+                  {checking ? (
+                    <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
+                  ) : comp.installed ? (
+                    <CheckCircle2 className="w-5 h-5 text-green-500" />
+                  ) : comp.installing ? (
+                    <Loader2 className="w-5 h-5 animate-spin text-primary" />
+                  ) : comp.optional ? (
+                    <AlertCircle className="w-5 h-5 text-status-paused" />
+                  ) : (
+                    <XCircle className="w-5 h-5 text-destructive" />
+                  )}
+                </div>
 
-              {/* Info */}
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium">{comp.name}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t(`setup.${comp.description}`)}
-                </p>
-                {comp.installing && (
-                  <Progress value={comp.progress} className="h-1 mt-2" />
-                )}
-                {comp.error && (
-                  <p className="text-xs text-destructive mt-1">{comp.error}</p>
-                )}
-              </div>
+                {/* Info */}
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium">
+                    {comp.name}
+                    {comp.optional && (
+                      <span className="ms-2 text-[11px] font-normal text-muted-foreground">
+                        {t("setup.recommended")}
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(`setup.${comp.description}`)}
+                  </p>
+                  {comp.installing && (
+                    <Progress value={comp.progress} className="h-1 mt-2" />
+                  )}
+                  {comp.error && (
+                    <p className="text-xs text-destructive mt-1">
+                      {comp.error}
+                    </p>
+                  )}
+                </div>
 
-              {/* Action */}
-              {!checking &&
-                !comp.installed &&
-                !comp.installing &&
-                !isAndroid && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="flex-shrink-0"
-                    onClick={() => installComponent(comp.key)}
-                  >
-                    <Download className="w-3.5 h-3.5 mr-1" />
-                    {t("setup.install")}
-                  </Button>
-                )}
-            </div>
-          ))}
+                {/* Action */}
+                {!checking &&
+                  !comp.installed &&
+                  !comp.installing &&
+                  !isAndroid && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="flex-shrink-0"
+                      onClick={() => installComponent(comp.key)}
+                    >
+                      <Download className="w-3.5 h-3.5 me-1" />
+                      {t("setup.install")}
+                    </Button>
+                  )}
+              </div>
+            ))}
         </div>
 
         {/* Actions */}
         <div className="flex flex-col gap-2">
           {anyMissing && !checking && !isAndroid && (
             <Button onClick={installAll} className="w-full rounded-lg">
-              <Download className="w-4 h-4 mr-2" />
+              <Download className="w-4 h-4 me-2" />
               {t("setup.installAllMissing")}
             </Button>
           )}
@@ -472,7 +525,7 @@ export function SetupPage({ onComplete }: SetupPageProps) {
           {/* On Android: offer a "Termux is ready" continue even if status shows X */}
           {isAndroid && !checking && anyMissing && (
             <Button onClick={onComplete} className="w-full rounded-lg">
-              <CheckCircle2 className="w-4 h-4 mr-2" />
+              <CheckCircle2 className="w-4 h-4 me-2" />
               {t("setup.termuxContinue")}
             </Button>
           )}
@@ -486,11 +539,11 @@ export function SetupPage({ onComplete }: SetupPageProps) {
               {allReady ? (
                 <>
                   {t("setup.continue")}
-                  <ArrowRight className="w-4 h-4 ml-2" />
+                  <ArrowRight className="w-4 h-4 ms-2 rtl:rotate-180" />
                 </>
               ) : (
                 <>
-                  <RefreshCw className="w-4 h-4 mr-2" />
+                  <RefreshCw className="w-4 h-4 me-2" />
                   {t("setup.recheck")}
                 </>
               )}

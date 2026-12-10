@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useAtomValue } from "jotai";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,8 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { commands, type PlaylistInfo } from "@/lib/tauri";
+import { useDownloads } from "@/hooks/useDownloads";
+import { toast } from "sonner";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -22,19 +24,29 @@ import {
 
 interface PlaylistDownloadProps {
   onDownloadStart: () => void;
+  /** Prefill from the single-video tab when a playlist link was detected. */
+  initialUrl?: string;
 }
 
-export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
+export function PlaylistDownload({
+  onDownloadStart,
+  initialUrl,
+}: PlaylistDownloadProps) {
   const { t } = useTranslation();
   const platform = useAtomValue(platformAtom);
   const isAndroid = platform === "android";
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl ?? "");
+  useEffect(() => {
+    if (initialUrl) setUrl(initialUrl);
+  }, [initialUrl]);
   const [loading, setLoading] = useState(false);
   const [playlist, setPlaylist] = useState<PlaylistInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [startIndex, setStartIndex] = useState("1");
   const [endIndex, setEndIndex] = useState("");
   const [selectedQuality, setSelectedQuality] = useState<string>("best");
+  const [starting, setStarting] = useState(false);
+  const { loadDownloads } = useDownloads();
 
   const handleFetchPlaylist = useCallback(async () => {
     if (!url.trim()) return;
@@ -49,11 +61,15 @@ export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
       setStartIndex("1");
       setEndIndex(String(info.entryCount));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch playlist");
+      setError(
+        err instanceof Error
+          ? err.message
+          : String(err || t("download.fetchPlaylistFailed")),
+      );
     } finally {
       setLoading(false);
     }
-  }, [url]);
+  }, [url, t]);
 
   const handleDownloadPlaylist = useCallback(async () => {
     if (!playlist) return;
@@ -61,20 +77,42 @@ export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
     const start = parseInt(startIndex, 10) || 1;
     const end = parseInt(endIndex, 10) || playlist.entryCount;
 
+    setStarting(true);
     try {
-      await commands.startPlaylistDownload({
+      const ids = await commands.startPlaylistDownload({
         url: url.trim(),
         startIndex: start,
         endIndex: end,
         format: selectedQuality,
+        playlistTitle: playlist.title,
+        entries: playlist.entries.filter(
+          (e) => e.index >= start && e.index <= end,
+        ),
       });
+      await loadDownloads();
+      toast.success(t("download.playlistQueued", { count: ids.length }));
       onDownloadStart();
       setUrl("");
       setPlaylist(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start download");
+      setError(
+        err instanceof Error
+          ? err.message
+          : String(err || t("download.startFailed")),
+      );
+    } finally {
+      setStarting(false);
     }
-  }, [playlist, url, startIndex, endIndex, selectedQuality, onDownloadStart]);
+  }, [
+    playlist,
+    url,
+    startIndex,
+    endIndex,
+    selectedQuality,
+    onDownloadStart,
+    loadDownloads,
+    t,
+  ]);
 
   const handlePaste = useCallback(async () => {
     try {
@@ -92,6 +130,7 @@ export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
         className={`flex gap-2 items-center ${isAndroid ? "w-full overflow-hidden" : ""}`}
       >
         <Input
+          dir="ltr"
           placeholder={t("download.playlistPlaceholder")}
           value={url}
           onChange={(e) => setUrl(e.target.value)}
@@ -161,7 +200,7 @@ export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
           disabled={!url.trim() || loading}
           className="h-12 rounded-full shadow-sm text-base font-medium whitespace-nowrap"
         >
-          {loading ? <Loader2 className="w-5 h-5 animate-spin mr-2" /> : null}
+          {loading ? <Loader2 className="w-5 h-5 animate-spin me-2" /> : null}
           <span className="hidden sm:inline">
             {t("download.fetchPlaylist")}
           </span>
@@ -239,7 +278,12 @@ export function PlaylistDownload({ onDownloadStart }: PlaylistDownloadProps) {
               </div>
             </div>
 
-            <Button onClick={handleDownloadPlaylist} className="w-full">
+            <Button
+              onClick={handleDownloadPlaylist}
+              disabled={starting}
+              className="w-full"
+            >
+              {starting && <Loader2 className="w-4 h-4 animate-spin" />}
               {t("download.downloadSelected")} (
               {(parseInt(endIndex) || playlist.entryCount) -
                 (parseInt(startIndex) || 1) +

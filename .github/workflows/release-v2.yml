@@ -38,6 +38,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: false
+          # v3 apps look for updates under releases/latest: a v2 release must
+          # never become "latest", or every v3 update check gets a 404.
+          make_latest: false
           generate_release_notes: true
           body_path: .github/release-notes-v2.md
           files: |

@@ -49,5 +49,15 @@ export default defineConfig(() => ({
     watch: {
       ignored: ["**/src-tauri/**"],
     },
+    // Browser preview only: the dev mock reads real offline-translation models
+    // through this proxy (the bucket sends no CORS headers). The app itself
+    // downloads them in Rust.
+    proxy: {
+      "/bergamot-models": {
+        target: "https://bergamot.s3.amazonaws.com",
+        changeOrigin: true,
+        rewrite: (p: string) => p.replace(/^\/bergamot-models/, "/models"),
+      },
+    },
   },
 }));

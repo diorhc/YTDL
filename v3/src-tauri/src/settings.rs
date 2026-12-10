@@ -41,7 +41,7 @@ impl Default for AppSettings {
 
         Self {
             theme: "system".to_string(),
-            language: "en".to_string(),
+            language: "system".to_string(),
             download_path: download_dir.to_string_lossy().to_string(),
             notifications: true,
             close_to_tray: false,

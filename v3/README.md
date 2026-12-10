@@ -85,6 +85,11 @@ npm run tauri android build
 | 🍎 macOS   | `.dmg`               |
 | 🤖 Android | `.apk`               |
 
+> **Android:** yt-dlp, Python и ffmpeg встроены в приложение (библиотека
+> youtubedl-android), Termux больше не нужен. Из-за этой библиотеки Android-сборка
+> распространяется под **GPL-3.0**, десктопные сборки остаются под MIT. Подробнее:
+> [ANDROID_LICENSE.md](ANDROID_LICENSE.md).
+
 ## ✨ Advanced Features
 
 | Feature              | Description                                | Status |

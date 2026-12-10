@@ -53,8 +53,21 @@ export default {
           DEFAULT: "hsl(var(--success))",
           foreground: "hsl(var(--success-foreground))",
         },
+        // Download status palette (see globals.css). <alpha-value> keeps
+        // opacity modifiers like bg-status-done/15 working.
+        status: {
+          active: "hsl(var(--status-active) / <alpha-value>)",
+          queued: "hsl(var(--status-queued) / <alpha-value>)",
+          paused: "hsl(var(--status-paused) / <alpha-value>)",
+          done: "hsl(var(--status-done) / <alpha-value>)",
+          error: "hsl(var(--status-error) / <alpha-value>)",
+          merging: "hsl(var(--status-merging) / <alpha-value>)",
+        },
       },
       borderRadius: {
+        // Two semantic radii instead of rounded-[16|18|20|24px] everywhere.
+        surface: "1.25rem",
+        card: "1rem",
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",

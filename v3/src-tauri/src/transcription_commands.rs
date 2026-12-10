@@ -39,6 +39,29 @@ async fn wait_for_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Extracts a link's audio to mp3 in the app cache with the embedded yt-dlp.
+#[cfg(target_os = "android")]
+async fn extract_audio_embedded(app: &AppHandle, id: &str, url: &str) -> Result<PathBuf, String> {
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("transcribe");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let base = dir.join(format!("transcribe-{}", id));
+    let args = vec![
+        "-x".to_string(), "--audio-format".into(), "mp3".into(), "--audio-quality".into(), "0".into(),
+        "--no-warnings".into(), "--no-playlist".into(),
+        "-o".into(), format!("{}.%(ext)s", base.to_string_lossy()),
+        url.to_string(),
+    ];
+    crate::android_ytdl::run_quiet(app, "transcribe", args)
+        .await
+        .map_err(|e| format!("Audio extraction failed: {}", e))?;
+    let mp3 = base.with_extension("mp3");
+    if mp3.exists() {
+        Ok(mp3)
+    } else {
+        Err("Audio download failed: output file not found".to_string())
+    }
+}
+
 #[tauri::command]
 pub async fn start_transcription(
     app: AppHandle,
@@ -122,7 +145,21 @@ pub async fn start_transcription(
         {
             #[cfg(target_os = "android")]
             {
-                // On Android, use Termux to extract audio via yt-dlp
+                // Embedded yt-dlp when it's up. Local whisper still runs in
+                // Termux, which can only read shared storage, so it keeps
+                // the Termux extraction below.
+                if provider_clone != "local" && crate::android_ytdl::is_ready(&app_clone).await {
+                    match extract_audio_embedded(&app_clone, &id_clone, &source_clone).await {
+                        Ok(p) => {
+                            temp_files.push(p.clone());
+                            p
+                        }
+                        Err(e) => {
+                            transcription_bail!(db_clone, app_clone, &id_clone, e);
+                        }
+                    }
+                } else {
+                // Fallback: Termux extracts audio via yt-dlp
                 let (installed, has_perm) = crate::android_bridge::termux_info();
                 if !installed || !has_perm {
                     transcription_bail!(db_clone, app_clone, &id_clone,
@@ -214,6 +251,7 @@ pub async fn start_transcription(
                     temp_files.push(audio_path_buf.clone());
                     audio_path_buf
                 }
+                } // embedded / Termux
             }
 
             #[cfg(not(target_os = "android"))]
@@ -269,7 +307,7 @@ pub async fn start_transcription(
             PathBuf::from(source_clone)
         };
 
-        let (text, language) = if provider_clone == "local" {
+        let (text, language, segments) = if provider_clone == "local" {
             if whisper_cpp_clone.is_empty() || whisper_model_clone.is_empty() {
                 transcription_bail!(db_clone, app_clone, &id_clone, "Local transcription requires whisper_cpp_path and whisper_model_path. Please run setup first.");
             }
@@ -365,7 +403,7 @@ pub async fn start_transcription(
                     }
                 };
 
-                (text, String::new())
+                (text, String::new(), Vec::new())
             }
 
             // ── Desktop: run whisper-cli directly ──
@@ -441,6 +479,7 @@ pub async fn start_transcription(
                 "-f",
                 &audio_path_str,
                 "-otxt",
+                "-osrt",
                 "-of",
                 &output_base_str,
             ])
@@ -483,7 +522,16 @@ pub async fn start_transcription(
                 }
             };
 
-            (text, String::new())
+            // The .srt carries the timings; a missing one just means no subtitles.
+            let output_srt = output_base.with_extension("srt");
+            let segments = tokio::fs::read_to_string(&output_srt)
+                .await
+                .map(|s| crate::subtitles::parse_srt(&s))
+                .unwrap_or_default();
+            temp_files.push(output_txt.clone());
+            temp_files.push(output_srt);
+
+            (text, String::new(), segments)
             } // #[cfg(not(target_os = "android"))]
         } else {
             let api_key = if !api_key_clone.is_empty() {
@@ -519,9 +567,15 @@ pub async fn start_transcription(
             };
 
             let part = reqwest::multipart::Part::bytes(bytes).file_name("audio.mp3");
-            let form = reqwest::multipart::Form::new()
+            // whisper-1 can return timed segments; the gpt-4o models only
+            // return plain text, so they are asked for the default format.
+            let wants_segments = model.starts_with("whisper");
+            let mut form = reqwest::multipart::Form::new()
                 .text("model", model)
                 .part("file", part);
+            if wants_segments {
+                form = form.text("response_format", "verbose_json");
+            }
 
             let client = match reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(300))
@@ -559,11 +613,17 @@ pub async fn start_transcription(
 
             let text = json["text"].as_str().unwrap_or("").to_string();
             let language = json["language"].as_str().unwrap_or("").to_string();
-            (text, language)
+            let segments = crate::subtitles::segments_from_openai(&json);
+            (text, language, segments)
         };
 
         if let Ok(db_lock) = db_clone.lock() {
-            let _ = db_lock.update_transcript_complete(&id_clone, &text, &language);
+            let segments_json = if segments.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&segments).unwrap_or_default()
+            };
+            let _ = db_lock.update_transcript_complete(&id_clone, &text, &language, &segments_json);
         }
 
         let _ = app_clone.emit(
@@ -573,7 +633,8 @@ pub async fn start_transcription(
                 "progress": 100.0,
                 "status": "completed",
                 "text": text,
-                "language": language
+                "language": language,
+                "hasSegments": !segments.is_empty()
             }),
         );
 
@@ -1062,4 +1123,105 @@ async fn install_local_transcription_android(
         "whisperCppPath": whisper_path,
         "whisperModelPath": model_path,
     }))
+}
+
+/// Text of a transcript in the requested format: `srt`, `vtt` or `txt`
+/// (timestamped paragraphs when timings exist, otherwise the plain text).
+pub fn render_transcript(text: &str, segments_json: &str, format: &str) -> Result<String, String> {
+    let segments: Vec<crate::subtitles::Segment> = if segments_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(segments_json).map_err(|e| e.to_string())?
+    };
+    match format {
+        "srt" | "vtt" if segments.is_empty() => Err("no_timings".into()),
+        "srt" => Ok(crate::subtitles::to_srt(&segments)),
+        "vtt" => Ok(crate::subtitles::to_vtt(&segments)),
+        "txt" if !segments.is_empty() => Ok(crate::subtitles::to_timed_text(&segments)),
+        "txt" => Ok(text.to_string()),
+        other => Err(format!("unknown format: {}", other)),
+    }
+}
+
+/// Writes a transcript to a file the user picked in the save dialog.
+#[tauri::command]
+pub async fn export_transcript(
+    db: State<'_, Arc<Mutex<Database>>>,
+    id: String,
+    format: String,
+    path: String,
+) -> Result<(), String> {
+    let (_, _, text, segments) = {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .get_transcript_content(&id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "not_found".to_string())?
+    };
+    let content = render_transcript(&text, &segments, &format)?;
+    tokio::fs::write(&path, content).await.map_err(|e| e.to_string())
+}
+
+/// `video.srt` next to a local source file, so players pick the subtitles up
+/// automatically. Never overwrites: picks `video (2).srt` and so on instead.
+fn subtitle_path_for(source: &std::path::Path) -> Option<PathBuf> {
+    let dir = source.parent()?;
+    let stem = source.file_stem()?.to_string_lossy().to_string();
+    let first = dir.join(format!("{}.srt", stem));
+    if !first.exists() {
+        return Some(first);
+    }
+    (2..100)
+        .map(|n| dir.join(format!("{} ({}).srt", stem, n)))
+        .find(|p| !p.exists())
+}
+
+/// Saves subtitles next to the transcribed file; returns the written path.
+#[tauri::command]
+pub async fn save_subtitles_next_to_source(
+    db: State<'_, Arc<Mutex<Database>>>,
+    id: String,
+) -> Result<String, String> {
+    let (source, _, text, segments) = {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .get_transcript_content(&id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "not_found".to_string())?
+    };
+    let source_path = std::path::Path::new(&source);
+    if source.starts_with("http://") || source.starts_with("https://") || !source_path.is_file() {
+        return Err("source_not_local".into());
+    }
+    let content = render_transcript(&text, &segments, "srt")?;
+    let target = subtitle_path_for(source_path).ok_or_else(|| "no_free_name".to_string())?;
+    tokio::fs::write(&target, content).await.map_err(|e| e.to_string())?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn renders_formats_and_refuses_subtitles_without_timings() {
+        let seg = r#"[{"start":0.0,"end":1.5,"text":"Hi"}]"#;
+        assert!(render_transcript("Hi", seg, "srt").unwrap().contains("00:00:00,000 --> 00:00:01,500"));
+        assert!(render_transcript("Hi", seg, "vtt").unwrap().starts_with("WEBVTT"));
+        assert_eq!(render_transcript("Hi", seg, "txt").unwrap(), "[00:00:00] Hi");
+        assert_eq!(render_transcript("Plain", "", "txt").unwrap(), "Plain");
+        assert_eq!(render_transcript("Plain", "", "srt"), Err("no_timings".into()));
+    }
+
+    #[test]
+    fn subtitle_name_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("ytdl-srt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        assert_eq!(subtitle_path_for(&video).unwrap(), dir.join("clip.srt"));
+        std::fs::write(dir.join("clip.srt"), b"old").unwrap();
+        assert_eq!(subtitle_path_for(&video).unwrap(), dir.join("clip (2).srt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

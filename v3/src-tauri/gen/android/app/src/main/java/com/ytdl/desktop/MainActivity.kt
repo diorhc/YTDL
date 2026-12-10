@@ -143,7 +143,9 @@ class MainActivity : TauriActivity() {
       for (perm in listOf(
         Manifest.permission.READ_MEDIA_VIDEO,
         Manifest.permission.READ_MEDIA_AUDIO,
-        Manifest.permission.READ_MEDIA_IMAGES
+        Manifest.permission.READ_MEDIA_IMAGES,
+        // Download progress and "new videos" alerts are hidden without it.
+        Manifest.permission.POST_NOTIFICATIONS
       )) {
         if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
           permsToRequest.add(perm)

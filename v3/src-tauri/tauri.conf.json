@@ -1,6 +1,6 @@
 {
   "productName": "YTDL",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "identifier": "com.ytdl.desktop",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -18,11 +18,12 @@
         "minHeight": 500,
         "decorations": false,
         "transparent": true,
-        "center": true
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self' tauri: asset:; img-src 'self' data: https://i.ytimg.com https://yt3.ggpht.com https://yt3.googleusercontent.com https://*.ytimg.com asset: tauri: blob:; connect-src 'self' ipc: http://ipc.localhost https://api.github.com https://github.com https://api.openai.com https://huggingface.co https://www.gyan.dev https://www.youtube.com https://f-droid.org tauri: asset:; style-src 'self' 'unsafe-inline' tauri: asset:; script-src 'self' tauri: asset:; media-src 'self' https: blob: data:; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; child-src 'self' https://www.youtube.com https://www.youtube-nocookie.com"
+      "csp": "default-src 'self' tauri: asset:; img-src 'self' data: https://i.ytimg.com https://yt3.ggpht.com https://yt3.googleusercontent.com https://*.ytimg.com asset: tauri: blob:; connect-src 'self' ipc: http://ipc.localhost https://api.github.com https://github.com https://api.openai.com https://huggingface.co https://www.gyan.dev https://www.youtube.com https://f-droid.org tauri: asset:; style-src 'self' 'unsafe-inline' tauri: asset:; script-src 'self' 'wasm-unsafe-eval' tauri: asset:; worker-src 'self' tauri: asset:; media-src 'self' https: blob: data:; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; child-src 'self' https://www.youtube.com https://www.youtube-nocookie.com"
     }
   },
   "bundle": {
@@ -60,6 +61,11 @@
     "longDescription": "YTDL is a cross-platform video downloader, RSS subscription manager, and AI-powered transcriber built with Tauri, React, and Rust."
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["ytdl"]
+      }
+    },
     "shell": {
       "open": "^https?://"
     },

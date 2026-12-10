@@ -1,5 +1,7 @@
 import { memo, useEffect, useState, useMemo } from "react";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { useTranslation } from "react-i18next";
+import i18n from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -32,6 +34,7 @@ import {
   Rss as RssIcon,
   RefreshCw,
   Trash2,
+  SlidersHorizontal,
   Loader2,
   Download,
   DownloadCloud,
@@ -43,6 +46,8 @@ import {
   Video,
 } from "lucide-react";
 import { useRss } from "@/hooks/useRss";
+import { RowSkeleton } from "@/components/ui/skeleton";
+import { FeedSettingsDialog } from "@/components/FeedSettingsDialog";
 import type { RssFeed, RssItem } from "@/lib/tauri";
 import { commands, events, type RssSyncProgressEvent } from "@/lib/tauri";
 import { toast } from "sonner";
@@ -50,7 +55,10 @@ import { VideoPlayer } from "@/components/VideoPlayer";
 
 export function RssPage() {
   const { t } = useTranslation();
-  const { feeds, loading, addFeed, removeFeed, checkFeed } = useRss();
+  const { feeds, loading, addFeed, removeFeed, checkFeed, loadFeeds } =
+    useRss();
+  const [settingsFeedId, setSettingsFeedId] = useState<string | null>(null);
+  const settingsFeed = feeds.find((f) => f.id === settingsFeedId) ?? null;
   const [showAddDialog, setShowAddDialog] = useState(false);
   const [selectedFeedId, setSelectedFeedId] = useState<string | null>(null);
   const [authorFilterId, setAuthorFilterId] = useState<string>("all");
@@ -224,33 +232,36 @@ export function RssPage() {
 
   return (
     <TooltipProvider delayDuration={300}>
+      <FeedSettingsDialog
+        feed={settingsFeed}
+        open={settingsFeed !== null}
+        onOpenChange={(o) => !o && setSettingsFeedId(null)}
+        onSaved={() => void loadFeeds()}
+      />
       <div className="flex flex-col h-full bg-background">
         {/* Header */}
-        <div className="flex items-center justify-between px-4 sm:px-6 pt-6 pb-2 sm:pb-4">
-          <div>
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">
-              {t("rss.title")}
-            </h1>
-            <p className="text-sm text-muted-foreground font-medium mt-1">
-              {t("rss.subtitle")}
-            </p>
-          </div>
-          {feeds.length > 0 && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="outline"
-                  size="icon"
-                  className="h-10 w-10 sm:h-11 sm:w-11 rounded-full shadow-sm border-border/50 hover:bg-muted"
-                  onClick={handleRefreshAll}
-                >
-                  <RefreshCw className="w-4 h-4 sm:w-5 sm:h-5 text-primary" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t("rss.refreshAll")}</TooltipContent>
-            </Tooltip>
-          )}
-        </div>
+        <PageHeader
+          title={t("rss.title")}
+          description={t("rss.subtitle")}
+          actions={
+            feeds.length > 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    aria-label={t("rss.refreshAll", "Refresh all feeds")}
+                    className="h-10 w-10 sm:h-11 sm:w-11 rounded-full shadow-sm border-border/50 hover:bg-muted"
+                    onClick={handleRefreshAll}
+                  >
+                    <RefreshCw className="w-4 h-4 sm:w-5 sm:h-5 text-primary" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{t("rss.refreshAll")}</TooltipContent>
+              </Tooltip>
+            )
+          }
+        />
 
         {/* Channel Tabs */}
         <div className="px-4 sm:px-6 pb-2">
@@ -290,6 +301,7 @@ export function RssPage() {
                   syncEntry={syncProgress[feed.id]}
                   onClick={() => setSelectedFeedId(feed.id)}
                   onRefresh={() => checkFeed(feed.id)}
+                  onSettings={() => setSettingsFeedId(feed.id)}
                   onRemove={() => {
                     removeFeed(feed.id);
                     if (selectedFeedId === feed.id) setSelectedFeedId(null);
@@ -316,9 +328,12 @@ export function RssPage() {
 
         {/* Content area */}
         <ScrollArea className="flex-1 px-4 sm:px-6">
-          {loading ? (
-            <div className="flex items-center justify-center py-20">
-              <Loader2 className="w-10 h-10 animate-spin text-muted-foreground/50" />
+          {loading && feeds.length === 0 ? (
+            <div className="grid gap-4 py-2 sm:grid-cols-2" aria-busy="true">
+              <RowSkeleton />
+              <RowSkeleton />
+              <RowSkeleton />
+              <RowSkeleton />
             </div>
           ) : feeds.length === 0 ? (
             <EmptyState onAdd={() => setShowAddDialog(true)} />
@@ -335,7 +350,7 @@ export function RssPage() {
                           size="sm"
                           className="h-9 rounded-xl shadow-sm text-xs font-medium border-border/50 shrink-0"
                         >
-                          <Filter className="w-3.5 h-3.5 mr-2" />
+                          <Filter className="w-3.5 h-3.5 me-2" />
                           <span className="truncate max-w-[120px]">
                             {selectedAuthorLabel}
                           </span>
@@ -362,7 +377,7 @@ export function RssPage() {
                             <span className="truncate max-w-[200px]">
                               {option.name}
                             </span>
-                            <span className="ml-auto text-xs text-muted-foreground">
+                            <span className="ms-auto text-xs text-muted-foreground">
                               ({option.count})
                             </span>
                           </DropdownMenuItem>
@@ -381,20 +396,20 @@ export function RssPage() {
                     <TabsList className="bg-background/80 border border-border/50 rounded-xl h-9 inline-flex p-1 shadow-sm">
                       <TabsTrigger
                         value="all"
-                        className="rounded-lg text-xs px-2 sm:px-3 data-[state=active]:shadow-sm gap-1.5"
+                        className="rounded-lg text-xs px-2 sm:px-3 gap-1.5"
                       >
                         <Filter className="w-3 h-3" />
                         <span>{t("download.all")}</span>
                         <Badge
                           variant="secondary"
-                          className="ml-0.5 h-4 px-1 text-[9px] bg-muted/50"
+                          className="ms-0.5 h-4 px-1 text-[9px] bg-muted/50"
                         >
                           {typeCounts.all}
                         </Badge>
                       </TabsTrigger>
                       <TabsTrigger
                         value="video"
-                        className="rounded-lg text-xs px-2 sm:px-3 data-[state=active]:shadow-sm gap-1.5"
+                        className="rounded-lg text-xs px-2 sm:px-3 gap-1.5"
                       >
                         <Video className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">
@@ -402,14 +417,14 @@ export function RssPage() {
                         </span>
                         <Badge
                           variant="secondary"
-                          className="ml-0.5 h-4 px-1 text-[9px] bg-muted/50"
+                          className="ms-0.5 h-4 px-1 text-[9px] bg-muted/50"
                         >
                           {typeCounts.video}
                         </Badge>
                       </TabsTrigger>
                       <TabsTrigger
                         value="short"
-                        className="rounded-lg text-xs px-2 sm:px-3 data-[state=active]:shadow-sm gap-1.5"
+                        className="rounded-lg text-xs px-2 sm:px-3 gap-1.5"
                       >
                         <Smartphone className="w-3.5 h-3.5" />
                         <span className="hidden sm:inline">
@@ -417,7 +432,7 @@ export function RssPage() {
                         </span>
                         <Badge
                           variant="secondary"
-                          className="ml-0.5 h-4 px-1 text-[9px] bg-muted/50"
+                          className="ms-0.5 h-4 px-1 text-[9px] bg-muted/50"
                         >
                           {typeCounts.short}
                         </Badge>
@@ -434,7 +449,7 @@ export function RssPage() {
                       size="sm"
                       className="h-9 rounded-xl shadow-sm text-xs font-semibold w-full sm:w-auto"
                     >
-                      <DownloadCloud className="w-4 h-4 mr-2" />
+                      <DownloadCloud className="w-4 h-4 me-2" />
                       {t("rss.downloadAllNew")} ({newTopItems.length})
                     </Button>
                   </div>
@@ -473,9 +488,11 @@ export function RssPage() {
               if (playerUrl) {
                 commands
                   .startDownload(playerUrl)
-                  .then(() => toast.success("Download started"))
+                  .then(() => toast.success(t("messages.downloadStarted")))
                   .catch((err: unknown) =>
-                    toast.error(`Download failed: ${err}`),
+                    toast.error(
+                      t("messages.downloadFailed", { error: String(err) }),
+                    ),
                   );
               }
             }}
@@ -495,6 +512,7 @@ function ChannelTab({
   onClick,
   onRefresh,
   onRemove,
+  onSettings,
 }: {
   feed: RssFeed;
   isActive: boolean;
@@ -502,6 +520,7 @@ function ChannelTab({
   onClick: () => void;
   onRefresh: () => void;
   onRemove: () => void;
+  onSettings: () => void;
 }) {
   const { t } = useTranslation();
   const hasNewItems = feed.items?.some((i) => i.status === "not_queued");
@@ -578,7 +597,7 @@ function ChannelTab({
                 </div>
               )}
               {hasNewItems && (
-                <div className="absolute -top-1 -right-1 w-4 h-4 bg-green-500 rounded-full border-2 border-background shadow-sm" />
+                <div className="absolute -top-1 -end-1 w-4 h-4 bg-green-500 rounded-full border-2 border-background shadow-sm" />
               )}
             </div>
             <span
@@ -595,15 +614,24 @@ function ChannelTab({
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={onRefresh}>
-            <RefreshCw className="w-4 h-4 mr-2" />
+            <RefreshCw className="w-4 h-4 me-2" />
             {t("rss.checkNow")}
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={onSettings}>
+            <SlidersHorizontal className="w-4 h-4 me-2" />
+            {t("rss.feedSettings")}
+            {feed.autoDownload && (
+              <span className="ms-auto ps-3 text-[10px] font-medium text-status-done">
+                {t("rss.autoOn")}
+              </span>
+            )}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem
             onClick={onRemove}
             className="text-destructive focus:text-destructive"
           >
-            <Trash2 className="w-4 h-4 mr-2" />
+            <Trash2 className="w-4 h-4 me-2" />
             {t("rss.remove")}
           </DropdownMenuItem>
         </DropdownMenuContent>
@@ -732,7 +760,7 @@ const VideoCard = memo(function VideoCard({
       await commands.startDownload(item.url);
       toast.success(t("download.downloading"));
     } catch (err) {
-      toast.error(`Failed: ${err}`);
+      toast.error(t("messages.failed", { error: String(err) }));
     } finally {
       setDownloading(false);
     }
@@ -751,7 +779,7 @@ const VideoCard = memo(function VideoCard({
         );
       case "queued":
         return (
-          <Badge className="bg-blue-500/10 text-blue-500 border-blue-500/20 text-[10px] gap-1">
+          <Badge className="bg-status-active/10 text-status-active border-status-active/20 text-[10px] gap-1">
             <Clock className="w-2.5 h-2.5" />
             {t("download.queued")}
           </Badge>
@@ -762,7 +790,7 @@ const VideoCard = memo(function VideoCard({
   };
 
   return (
-    <div className="group rounded-[20px] overflow-hidden border border-border/50 dark:border-white/10 bg-card/60 backdrop-blur-md hover:border-border transition-all hover:shadow-md">
+    <div className="group surface-card overflow-hidden hover:border-border transition-all hover:shadow-md">
       {/* Thumbnail */}
       <div className="relative aspect-video bg-muted">
         {item.thumbnail ? (
@@ -780,7 +808,7 @@ const VideoCard = memo(function VideoCard({
 
         {/* Video type badge */}
         {isShort && (
-          <div className="absolute top-2 left-2">
+          <div className="absolute top-2 start-2">
             <Badge className="bg-red-500/90 text-white border-0 text-[10px] gap-1 shadow-sm">
               <Smartphone className="w-2.5 h-2.5" />
               Short
@@ -809,9 +837,9 @@ const VideoCard = memo(function VideoCard({
               disabled={downloading || item.status === "downloaded"}
             >
               {downloading ? (
-                <Loader2 className="w-4 h-4 mr-1.5 animate-spin" />
+                <Loader2 className="w-4 h-4 me-1.5 animate-spin" />
               ) : (
-                <Download className="w-4 h-4 mr-1.5" />
+                <Download className="w-4 h-4 me-1.5" />
               )}
               {downloading ? "..." : t("download.downloadNow")}
             </Button>
@@ -819,10 +847,10 @@ const VideoCard = memo(function VideoCard({
         </div>
 
         {/* Status badge */}
-        <div className="absolute top-2 right-2">{statusBadge()}</div>
+        <div className="absolute top-2 end-2">{statusBadge()}</div>
 
         {/* Date badge */}
-        <div className="absolute bottom-2 right-2">
+        <div className="absolute bottom-2 end-2">
           <span className="bg-black/60 backdrop-blur-md text-white font-medium text-[10px] px-2 py-1 rounded-md shadow-sm">
             {formatDate(item.publishedAt, t)}
           </span>
@@ -830,7 +858,7 @@ const VideoCard = memo(function VideoCard({
       </div>
 
       {/* Info */}
-      <div className="p-3 sm:p-4 bg-card/40 backdrop-blur-sm">
+      <div className="p-3 sm:p-4 ">
         <h3 className="text-sm sm:text-base font-bold line-clamp-2 leading-snug tracking-tight">
           {item.title}
         </h3>
@@ -878,7 +906,7 @@ const ShortCard = memo(function ShortCard({
       await commands.startDownload(item.url);
       toast.success(t("download.downloading"));
     } catch (err) {
-      toast.error(`Failed: ${err}`);
+      toast.error(t("messages.failed", { error: String(err) }));
     } finally {
       setDownloading(false);
     }
@@ -886,7 +914,7 @@ const ShortCard = memo(function ShortCard({
 
   return (
     <div
-      className="group relative rounded-[20px] overflow-hidden border border-border/50 dark:border-white/10 bg-card/60 backdrop-blur-md hover:border-border transition-all hover:shadow-md cursor-pointer"
+      className="group relative surface-card overflow-hidden hover:border-border transition-all hover:shadow-md cursor-pointer"
       onClick={() => onPlay(item.url, item.title, true)}
     >
       {/* Thumbnail — 9:16 aspect ratio for Shorts */}
@@ -905,7 +933,7 @@ const ShortCard = memo(function ShortCard({
         )}
 
         {/* Short badge */}
-        <div className="absolute top-2 left-2">
+        <div className="absolute top-2 start-2">
           <Badge className="bg-red-500/90 text-white border-0 text-[10px] gap-1 shadow-sm">
             <Smartphone className="w-2.5 h-2.5" />
             Short
@@ -914,7 +942,7 @@ const ShortCard = memo(function ShortCard({
 
         {/* Status badge */}
         {item.status === "downloaded" && (
-          <div className="absolute top-2 right-2">
+          <div className="absolute top-2 end-2">
             <Badge className="bg-green-500/10 text-green-500 border-green-500/20 text-[10px]">
               <CheckCircle2 className="w-2.5 h-2.5" />
             </Badge>
@@ -925,7 +953,7 @@ const ShortCard = memo(function ShortCard({
         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/40 transition-colors flex items-center justify-center opacity-0 group-hover:opacity-100">
           <div className="flex flex-col items-center gap-2">
             <div className="w-14 h-14 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center">
-              <Play className="w-7 h-7 text-white fill-white ml-0.5" />
+              <Play className="w-7 h-7 text-white fill-white ms-0.5" />
             </div>
             <Button
               size="sm"
@@ -940,7 +968,7 @@ const ShortCard = memo(function ShortCard({
               {downloading ? (
                 <Loader2 className="w-3 h-3 animate-spin" />
               ) : (
-                <Download className="w-3 h-3 mr-1" />
+                <Download className="w-3 h-3 me-1" />
               )}
               {downloading ? "..." : t("download.downloadNow")}
             </Button>
@@ -948,7 +976,7 @@ const ShortCard = memo(function ShortCard({
         </div>
 
         {/* Bottom gradient with title */}
-        <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-3 pt-10">
+        <div className="absolute bottom-0 start-0 end-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent p-3 pt-10">
           <p className="text-white text-xs font-medium line-clamp-2 leading-snug">
             {item.title}
           </p>
@@ -963,7 +991,7 @@ const ShortCard = memo(function ShortCard({
             <span className="text-white/70 text-[10px] truncate">
               {feedTitle}
             </span>
-            <span className="text-white/50 text-[10px] ml-auto">
+            <span className="text-white/50 text-[10px] ms-auto">
               {formatDate(item.publishedAt, t)}
             </span>
           </div>
@@ -1012,6 +1040,7 @@ function AddFeedDialog({
           <div className="space-y-2">
             <Label>{t("rss.feedUrl")}</Label>
             <Input
+              dir="ltr"
               placeholder={t("rss.feedUrlPlaceholder")}
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -1029,7 +1058,7 @@ function AddFeedDialog({
             {t("common.cancel")}
           </Button>
           <Button onClick={handleAdd} disabled={!url.trim() || adding}>
-            {adding && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+            {adding && <Loader2 className="w-4 h-4 me-2 animate-spin" />}
             {t("rss.addFeed")}
           </Button>
         </DialogFooter>
@@ -1055,7 +1084,7 @@ function EmptyState({ onAdd }: { onAdd: () => void }) {
         {t("rss.noFeedsDesc")}
       </p>
       <Button onClick={onAdd} className="rounded-lg">
-        <Plus className="w-4 h-4 mr-2" />
+        <Plus className="w-4 h-4 me-2" />
         {t("rss.addFeed")}
       </Button>
     </div>
@@ -1084,7 +1113,7 @@ function formatDate(
       return t
         ? t("rss.weeksAgo", { count: Math.floor(diffD / 7) })
         : `${Math.floor(diffD / 7)}w ago`;
-    return date.toLocaleDateString(undefined, {
+    return date.toLocaleDateString(i18n.language, {
       month: "short",
       day: "numeric",
       year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,

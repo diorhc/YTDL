@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { OfflineJob } from "@/lib/offlineTranslate";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // --- Download types ---
@@ -16,8 +17,10 @@ export interface DownloadItem {
   formatId?: string;
   formatLabel?: string;
   error?: string;
+  /** Category of `error`, see lib/downloadErrors.ts */
+  errorCode?: string;
   priority?: number;
-  source?: "single" | "playlist";
+  source?: "single" | "playlist" | "rss";
   createdAt: string;
   updatedAt?: string;
 }
@@ -29,7 +32,24 @@ export type DownloadStatus =
   | "completed"
   | "error"
   | "cancelled"
-  | "merging";
+  | "merging"
+  /** Live stream being recorded (size so far instead of a percentage). */
+  | "recording"
+  /** Premiere / scheduled stream that has not started yet. */
+  | "waiting"
+  /** Network dropped: waiting for it to come back, then continuing. */
+  | "retrying";
+
+/** One line of Settings → Diagnostics. */
+export interface DiagnosticCheck {
+  id: "app" | "ytdlp" | "ffmpeg" | "deno" | "cookies" | "network" | "disk";
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  hint?: string | null;
+}
+
+/** Live choice for a stream or premiere (see start_download). */
+export type LiveMode = "from_start" | "now" | "wait";
 
 export interface VideoInfo {
   id: string;
@@ -39,6 +59,10 @@ export interface VideoInfo {
   uploader?: string;
   url: string;
   formats: VideoFormat[];
+  /** yt-dlp live_status: is_live, is_upcoming, post_live, was_live, not_live */
+  liveStatus?: string | null;
+  /** Scheduled start of an upcoming stream / premiere (Unix seconds). */
+  releaseTimestamp?: number | null;
 }
 
 export interface VideoFormat {
@@ -76,6 +100,10 @@ export interface PlaylistDownloadOptions {
   startIndex?: number;
   endIndex?: number;
   format?: string;
+  /** Already-fetched entries; lets the backend skip re-reading the playlist. */
+  entries?: PlaylistEntry[];
+  /** Folder name for this playlist's files. */
+  playlistTitle?: string;
   [key: string]: unknown; // Add index signature for Tauri invoke compatibility
 }
 
@@ -88,7 +116,10 @@ export interface RssFeed {
   channelAvatar?: string;
   lastChecked?: string;
   autoDownload: boolean;
-  keywords: string[];
+  /** Record this channel's live streams when they start. */
+  watchLive?: boolean;
+  /** Stored as a JSON string by the backend; may also arrive as an array. */
+  keywords: string[] | string;
   ignoreKeywords: string[];
   items: RssItem[];
 }
@@ -139,12 +170,27 @@ export interface AppSettings {
   embedThumbnail: boolean;
   embedMetadata: boolean;
   browserForCookies: string;
+  /** Netscape cookies.txt used instead of a browser ("" = none). */
+  cookiesFile: string;
   configPath: string;
   ytdlpFlags: string;
   // RSS settings
   rssCheckInterval: number;
   rssNotifications: boolean;
   rssAutoDownload: boolean;
+  // Output & post-processing
+  fileLayout: "flat" | "channel";
+  playlistFolders: boolean;
+  /** Playlists and RSS skip videos in the download archive. */
+  skipDownloaded: boolean;
+  /** Queue downloads interrupted by quitting the app again on launch. */
+  resumeOnStart: boolean;
+  subtitles: "off" | "embed";
+  subtitleLangs: string;
+  sponsorblock: "off" | "mark" | "remove";
+  autoUpdateYtdlp: boolean;
+  /** Desktop: accept links sent from a phone on the same network. */
+  remoteEnabled: boolean;
 }
 
 // --- Transcript types ---
@@ -160,6 +206,8 @@ export interface RawTranscriptItem {
   durationSecs?: number;
   createdAt?: string;
   error?: string;
+  /** Timed segments exist, so SRT/VTT export is possible. */
+  hasSegments?: boolean;
 }
 
 /** Normalised transcript item used throughout the UI */
@@ -174,19 +222,62 @@ export interface TranscriptItem {
   duration?: string;
   createdAt: string;
   error?: string;
+  hasSegments: boolean;
+  /** Original URL or local file path. */
+  sourcePath: string;
+}
+
+export type TranscriptExportFormat = "srt" | "vtt" | "txt";
+
+/** "Send from phone" receiver: page address and its QR code. */
+export interface RemoteInfo {
+  url: string | null;
+  qrSvg: string | null;
+  port: number;
 }
 
 // --- Tauri commands ---
 export const commands = {
   // Download commands
-  startDownload: (url: string, formatId?: string) =>
-    invoke<string>("start_download", { url, formatId }),
+  startDownload: (
+    url: string,
+    formatId?: string,
+    formatLabel?: string,
+    meta?: {
+      title?: string;
+      thumbnail?: string;
+      section?: string;
+      live?: LiveMode;
+      liveChat?: boolean;
+      splitMinutes?: number;
+    },
+  ) =>
+    invoke<string>("start_download", {
+      url,
+      formatId,
+      formatLabel,
+      title: meta?.title,
+      thumbnail: meta?.thumbnail,
+      section: meta?.section,
+      live: meta?.live,
+      liveChat: meta?.liveChat,
+      splitMinutes: meta?.splitMinutes || undefined,
+    }),
+  setFeedWatchLive: (id: string, on: boolean) =>
+    invoke<void>("set_feed_watch_live", { id, on }),
+  runDiagnostics: () =>
+    invoke<{ checks: DiagnosticCheck[]; report: string }>("run_diagnostics"),
+  saveDiagnosticsReport: (path: string, report: string) =>
+    invoke<void>("save_diagnostics_report", { path, report }),
   pauseDownload: (id: string) => invoke<void>("pause_download", { id }),
   resumeDownload: (id: string) => invoke<void>("resume_download", { id }),
   cancelDownload: (id: string) => invoke<void>("cancel_download", { id }),
-  retryDownload: (id: string) => invoke<void>("retry_download", { id }),
+  /** Retry a failed download, optionally switching to another format. */
+  retryDownload: (id: string, formatId?: string) =>
+    invoke<void>("retry_download", { id, formatId }),
+  /** Resolves to `true` when a file was removed from disk. */
   deleteDownload: (id: string, deleteFile: boolean) =>
-    invoke<void>("delete_download", { id, deleteFile }),
+    invoke<boolean>("delete_download", { id, deleteFile }),
   getDownloads: () => invoke<DownloadItem[]>("get_downloads"),
   getVideoInfo: (url: string) => invoke<VideoInfo>("get_video_info", { url }),
   getPlaylistInfo: (url: string) =>
@@ -233,6 +324,11 @@ export const commands = {
   startTranscription: (source: string, modelSize?: string) =>
     invoke<string>("start_transcription", { source, modelSize }),
   getTranscripts: () => invoke<RawTranscriptItem[]>("get_transcripts"),
+  exportTranscript: (id: string, format: TranscriptExportFormat, path: string) =>
+    invoke<void>("export_transcript", { id, format, path }),
+  /** Writes video.srt next to a transcribed local file; returns its path. */
+  saveSubtitlesNextToSource: (id: string) =>
+    invoke<string>("save_subtitles_next_to_source", { id }),
   deleteTranscript: (id: string) => invoke<void>("delete_transcript", { id }),
   checkOpenaiTranscriptionApi: (apiKey: string, model: string) =>
     invoke<{ ok: boolean; model: string }>("check_openai_transcription_api", {
@@ -247,16 +343,77 @@ export const commands = {
       whisperModelPath: string;
     }>("install_local_transcription", { modelId }),
 
+  // Sign-in (cookies)
+  /** Browsers with a profile on this computer, best choice first. */
+  detectBrowsers: () => invoke<string[]>("detect_browsers"),
+  /** Translate a transcript (OpenAI); returns the new copy, progress via events. */
+  translateTranscript: (id: string, language: string, code: string) =>
+    invoke<{ id: string; title: string; source: string; offline?: OfflineJob }>(
+      "translate_transcript",
+      { id, language, code },
+    ),
+  offlineTranslationProgress: (id: string, progress: number) =>
+    invoke<void>("offline_translation_progress", { id, progress }),
+  finishOfflineTranslation: (
+    id: string,
+    sourceId: string,
+    code: string,
+    result: { lines?: string[]; error?: string },
+  ) =>
+    invoke<void>("finish_offline_translation", {
+      id,
+      sourceId,
+      code,
+      lines: result.lines ?? null,
+      error: result.error ?? null,
+    }),
+  /** Languages with offline (Bergamot) models. */
+  offlineTranslationLanguages: () => invoke<string[]>("offline_translation_languages"),
+  offlineModelsSize: () => invoke<number>("offline_models_size"),
+  clearOfflineModels: () => invoke<void>("clear_offline_models"),
+  /** Videos the download archive remembers. */
+  archiveCount: () => invoke<number>("archive_count"),
+  archiveClear: () => invoke<void>("archive_clear"),
+  /** Cookie count in a cookies.txt; rejects with not_netscape / empty / not_found. */
+  validateCookiesFile: (path: string) =>
+    invoke<number>("validate_cookies_file", { path }),
+
+  // Send from phone (desktop)
+  remoteStart: (strings: Record<string, string>) =>
+    invoke<RemoteInfo>("remote_start", { strings }),
+  remoteStop: () => invoke<void>("remote_stop"),
+  /** QR + address that downloads a finished file on the phone. */
+  remoteFileLink: (id: string, strings: Record<string, string>) =>
+    invoke<{ url?: string | null; qrSvg?: string | null; started: boolean }>(
+      "remote_file_link",
+      { id, strings },
+    ),
+  /** New secret link; phones that scanned the old code stop working. */
+  remoteReset: () => invoke<RemoteInfo>("remote_reset"),
+
   // App commands
   getPlatform: () => invoke<string>("get_platform"),
+  /** Android: link shared to YTDL from another app (consumed once). */
+  takeSharedUrl: () => invoke<string | null>("take_shared_url"),
   getAppVersion: () => invoke<string>("get_app_version"),
   getBinaryInfo: () => invoke<Record<string, unknown>>("get_binary_info"),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
-  openPath: (path: string) => invoke<void>("open_path", { path }),
+  /** `true` = file opened, `false` = file missing, its folder was opened. */
+  openPath: (path: string) => invoke<boolean>("open_path", { path }),
+  /** Opens the file manager with the file selected. */
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+  /** Adds transcript subtitles to a video as a track; returns the new file. */
+  /** Adds subtitles as a track, or draws them into the picture (`burn`). */
+  embedTranscript: (id: string, video: string, burn = false) =>
+    invoke<string>("embed_transcript", { id, video, burn }),
   checkYtdlp: () => invoke<boolean>("check_ytdlp"),
   checkFfmpeg: () => invoke<boolean>("check_ffmpeg"),
   installYtdlp: () => invoke<void>("install_ytdlp"),
   installFfmpeg: () => invoke<void>("install_ffmpeg"),
+  /** Deno version string, or null when no JS runtime is available. */
+  checkDeno: () => invoke<string | null>("check_deno"),
+  /** Installs Deno (verified SHA-256) into the tools folder; returns its version. */
+  installDeno: () => invoke<string>("install_deno"),
   getYtdlpVersion: () => invoke<string>("get_ytdlp_version"),
   getYtdlpLatestVersion: () => invoke<string>("get_ytdlp_latest_version"),
   updateYtdlp: () => invoke<void>("update_ytdlp"),
@@ -307,11 +464,19 @@ export interface DownloadProgressEvent {
 export interface DownloadCompleteEvent {
   id: string;
   outputPath: string;
+  fileSize?: number;
+}
+
+export interface DownloadUpdatedEvent {
+  id: string;
+  title?: string;
+  thumbnail?: string;
 }
 
 export interface DownloadErrorEvent {
   id: string;
   error: string;
+  code?: string;
 }
 
 export interface RssUpdatedEvent {
@@ -351,6 +516,20 @@ export const events = {
     listen("download-status", (e) =>
       callback(e.payload as { id: string; status: DownloadStatus }),
     ),
+  onDownloadUpdated: (
+    callback: (event: DownloadUpdatedEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<DownloadUpdatedEvent>("download-updated", (e) =>
+      callback(e.payload),
+    ),
+  onEmbedProgress: (
+    callback: (event: { id: string; progress: number }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string; progress: number }>("embed-progress", (e) => callback(e.payload)),
+  onDownloadRemoved: (
+    callback: (event: { id: string }) => void,
+  ): Promise<UnlistenFn> =>
+    listen<{ id: string }>("download-removed", (e) => callback(e.payload)),
   onRssUpdated: (
     callback: (event: RssUpdatedEvent) => void,
   ): Promise<UnlistenFn> =>

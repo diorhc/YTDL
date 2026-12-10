@@ -235,6 +235,25 @@ pub fn get_binary_dir(app_handle: &tauri::AppHandle) -> PathBuf {
     bin_dir
 }
 
+/// The app's tools folder (yt-dlp, ffmpeg, deno). Set once at startup.
+static TOOLS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_tools_dir(dir: PathBuf) {
+    let _ = TOOLS_DIR.set(dir);
+}
+
+/// PATH with the tools folder first, so yt-dlp finds the bundled Deno (its
+/// default JavaScript runtime for YouTube) and ffmpeg without extra flags.
+#[cfg(not(target_os = "android"))]
+fn path_with_tools_dir() -> Option<std::ffi::OsString> {
+    let dir = TOOLS_DIR.get()?;
+    let mut parts = vec![dir.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        parts.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(parts).ok()
+}
+
 /// Create a Command that hides the console window on Windows
 #[cfg(windows)]
 pub fn create_hidden_command(program: &str) -> Command {
@@ -244,12 +263,20 @@ pub fn create_hidden_command(program: &str) -> Command {
     
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Some(path) = path_with_tools_dir() {
+        cmd.env("PATH", path);
+    }
     cmd
 }
 
 #[cfg(not(windows))]
 pub fn create_hidden_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
+
+    #[cfg(not(target_os = "android"))]
+    if let Some(path) = path_with_tools_dir() {
+        cmd.env("PATH", path);
+    }
 
     // On Android, configure the process environment so that:
     //  1. PyInstaller-bundled one-file binaries (yt-dlp musl-static) can extract to TMPDIR
@@ -407,6 +434,11 @@ pub struct VideoInfo {
     pub uploader: String,
     pub url: String,
     pub formats: Vec<VideoFormat>,
+    /// yt-dlp `live_status`: `is_live`, `is_upcoming` (scheduled stream or
+    /// premiere), `post_live`, `was_live`, `not_live`.
+    pub live_status: Option<String>,
+    /// Scheduled start of an upcoming stream / premiere (Unix seconds).
+    pub release_timestamp: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,16 +492,80 @@ pub struct ActiveDownload {
     pub url: String,
     pub status: String,
     pub cancel_token: tokio::sync::watch::Sender<bool>,
+    /// Latest overall progress 0–100 (taskbar / tray summary).
+    pub progress: f64,
 }
 
 pub struct DownloadManager {
     pub active: HashMap<String, ActiveDownload>,
+    /// Number of yt-dlp processes currently holding a download slot.
+    running: usize,
+    /// Signalled whenever a slot is released so queued downloads can start.
+    slot_freed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for DownloadManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DownloadManager {
     pub fn new() -> Self {
         Self {
             active: HashMap::new(),
+            running: 0,
+            slot_freed: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Try to take one of `max_concurrent` download slots.
+    /// Returns `Err(notify)` with a handle to wait on when all slots are busy.
+    pub fn try_acquire_slot(
+        &mut self,
+        max_concurrent: usize,
+    ) -> Result<(), std::sync::Arc<tokio::sync::Notify>> {
+        if self.running < max_concurrent.max(1) {
+            self.running += 1;
+            Ok(())
+        } else {
+            Err(self.slot_freed.clone())
+        }
+    }
+
+    /// Release a slot taken with [`try_acquire_slot`] and wake queued downloads.
+    pub fn release_slot(&mut self) {
+        self.running = self.running.saturating_sub(1);
+        self.slot_freed.notify_waiters();
+    }
+
+    /// Store the latest progress of a running download.
+    pub fn set_progress(&mut self, id: &str, progress: f64) {
+        if let Some(d) = self.active.get_mut(id) {
+            d.progress = progress;
+        }
+    }
+
+    /// `(running, queued, average progress of running)` for the taskbar/tray.
+    pub fn summary(&self) -> (usize, usize, f64) {
+        let running: Vec<&ActiveDownload> = self
+            .active
+            .values()
+            .filter(|d| d.status == "downloading" || d.status == "merging")
+            .collect();
+        let queued = self.active.values().filter(|d| d.status == "queued").count();
+        let avg = if running.is_empty() {
+            0.0
+        } else {
+            running.iter().map(|d| d.progress).sum::<f64>() / running.len() as f64
+        };
+        (running.len(), queued, avg)
+    }
+
+    /// Mark a queued download as running (used for pause/resume bookkeeping).
+    pub fn set_status(&mut self, id: &str, status: &str) {
+        if let Some(d) = self.active.get_mut(id) {
+            d.status = status.to_string();
         }
     }
 
@@ -656,12 +752,17 @@ pub fn get_ffprobe_path(app_handle: &tauri::AppHandle) -> String {
 }
 
 /// Fetch video metadata via yt-dlp --dump-json
-pub async fn fetch_video_info(ytdlp: &str, url: &str) -> AppResult<VideoInfo> {
+pub async fn fetch_video_info(ytdlp: &str, url: &str, cookie_args: &[String]) -> AppResult<VideoInfo> {
     log::info!("[fetch_video_info] Using yt-dlp: {}", ytdlp);
     log::info!("[fetch_video_info] URL: {}", url);
     
+    // --no-playlist: a "watch?v=..&list=.." URL must describe ONE video, otherwise
+    // yt-dlp prints one JSON object per playlist entry and parsing fails.
     let output = create_hidden_command(ytdlp)
-        .args(["--dump-json", "--no-download", "--no-warnings", url])
+        .args(cookie_args)
+        // --ignore-no-formats-error: an upcoming stream / premiere has no
+        // formats yet; still return its title and start time.
+        .args(["--dump-json", "--no-download", "--no-warnings", "--no-playlist", "--ignore-no-formats-error", url])
         .output()
         .await
         .map_err(|e| {
@@ -734,12 +835,17 @@ fn parse_video_info_json_inner(json: &serde_json::Value, url: &str) -> AppResult
         uploader: json["uploader"].as_str().unwrap_or("Unknown").to_string(),
         url: url.to_string(),
         formats,
+        live_status: json["live_status"].as_str().map(str::to_string).or_else(|| {
+            json["is_live"].as_bool().filter(|l| *l).map(|_| "is_live".to_string())
+        }),
+        release_timestamp: json["release_timestamp"].as_i64(),
     })
 }
 
 /// Fetch playlist metadata via yt-dlp --flat-playlist
-pub async fn fetch_playlist_info(ytdlp: &str, url: &str) -> AppResult<PlaylistInfo> {
+pub async fn fetch_playlist_info(ytdlp: &str, url: &str, cookie_args: &[String]) -> AppResult<PlaylistInfo> {
     let output = create_hidden_command(ytdlp)
+        .args(cookie_args)
         .args([
             "-J",
             "--flat-playlist",
@@ -761,7 +867,11 @@ pub async fn fetch_playlist_info(ytdlp: &str, url: &str) -> AppResult<PlaylistIn
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| AppError::YtDlp(format!("Failed to parse yt-dlp JSON: {}", e)))?;
+    Ok(parse_playlist_json(&json))
+}
 
+/// Parse `yt-dlp -J --flat-playlist` output (desktop and Android).
+pub fn parse_playlist_json(json: &serde_json::Value) -> PlaylistInfo {
     let entries = json["entries"]
         .as_array()
         .unwrap_or(&Vec::new())
@@ -796,27 +906,400 @@ pub async fn fetch_playlist_info(ytdlp: &str, url: &str) -> AppResult<PlaylistIn
         })
         .collect::<Vec<_>>();
 
-    Ok(PlaylistInfo {
+    PlaylistInfo {
         id: json["id"].as_str().unwrap_or("").to_string(),
         title: json["title"].as_str().unwrap_or("Playlist").to_string(),
         entry_count: entries.len(),
         entries,
-    })
+    }
+}
+
+/// Extract a SHA-256 hash from a checksum file. Handles both `sha256sum`
+/// output (`<hash>  file.zip`) and PowerShell's `Get-FileHash` format used
+/// for Deno's Windows builds (`Hash      : ABC…`).
+pub fn parse_sha256_file(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .find(|tok| tok.len() == 64)
+        .map(|h| h.to_lowercase())
+}
+
+/// Release asset name of Deno for this machine, or None if unsupported.
+pub fn deno_asset_name() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("deno-x86_64-pc-windows-msvc.zip"),
+        ("windows", "aarch64") => Some("deno-aarch64-pc-windows-msvc.zip"),
+        ("macos", "x86_64") => Some("deno-x86_64-apple-darwin.zip"),
+        ("macos", "aarch64") => Some("deno-aarch64-apple-darwin.zip"),
+        ("linux", "x86_64") => Some("deno-x86_64-unknown-linux-gnu.zip"),
+        ("linux", "aarch64") => Some("deno-aarch64-unknown-linux-gnu.zip"),
+        _ => None,
+    }
+}
+
+/// Translate a format id coming from the UI into yt-dlp arguments.
+///
+/// Accepts either a raw yt-dlp format selector (e.g. `137+140`) or one of the
+/// quality keywords used by the settings page / playlist dialog
+/// (`best`, `2160p`/`4k`, `1440p`, `1080p`, `720p`, `480p`, `360p`, `audio`/`bestaudio`).
+/// Returns the args and whether the result is audio-only.
+pub fn resolve_format_args(format_id: Option<&str>, default_quality: &str) -> (Vec<String>, bool) {
+    let raw = format_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_quality)
+        .to_lowercase();
+
+    let capped = |h: u32| {
+        format!(
+            "bestvideo[height<={h}]+bestaudio/best[height<={h}]/bestvideo+bestaudio/best"
+        )
+    };
+
+    let (selector, audio_only) = match raw.as_str() {
+        "" | "best" => ("bestvideo+bestaudio/best".to_string(), false),
+        "4k" | "2160p" | "2160" => (capped(2160), false),
+        "1440p" | "1440" => (capped(1440), false),
+        "1080p" | "1080" => (capped(1080), false),
+        "720p" | "720" => (capped(720), false),
+        "480p" | "480" => (capped(480), false),
+        "360p" | "360" => (capped(360), false),
+        "audio" | "bestaudio" => ("bestaudio/best".to_string(), true),
+        // Anything else is treated as a raw yt-dlp selector picked in the quality dialog.
+        _ => (format_id.unwrap_or("").trim().to_string(), false),
+    };
+
+    let mut args = vec!["-f".to_string(), selector];
+    if audio_only {
+        args.push("-x".to_string());
+    } else {
+        args.push("--merge-output-format".to_string());
+        args.push("mp4".to_string());
+    }
+    (args, audio_only)
+}
+
+/// Machine-readable category for a download failure, so the UI can explain
+/// what happened and offer the right action (cookies, update yt-dlp, …).
+/// Derived from the message, so it also works for rows stored before this existed.
+pub fn classify_download_error(message: &str) -> &'static str {
+    let m = message.to_lowercase();
+    let any = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
+
+    if any(&["failed to spawn yt-dlp", "failed to execute yt-dlp", "yt-dlp path:", "program not found"]) {
+        "ytdlp_missing"
+    } else if any(&["ffmpeg not found", "ffprobe and ffmpeg not found", "ffmpeg is not installed"]) {
+        "ffmpeg_missing"
+    } else if any(&["no space left", "not enough space", "errno 28", "read-only file system", "cannot create download folder"]) {
+        "disk"
+    } else if any(&["could not copy chrome cookie database", "cookie database is locked", "database is locked"]) {
+        // Chromium keeps its cookie DB locked while running (Windows).
+        "cookies_locked"
+    } else if any(&[
+        "failed to decrypt with dpapi",
+        "failed to decrypt",
+        "app-bound",
+        "cookies database in",
+        "unsupported browser specified for cookies",
+        "does not look like a netscape format cookies file",
+    ]) {
+        "cookies_unreadable"
+    } else if any(&["http error 429", "too many requests", "rate-limit", "rate limit"]) {
+        "rate_limited"
+    } else if any(&[
+        "sign in to confirm",
+        "private video",
+        "members-only",
+        "join this channel",
+        "confirm your age",
+        "age-restricted",
+        "login required",
+        "use --cookies",
+        "cookies-from-browser",
+        "registered users",
+    ]) {
+        "auth_required"
+    } else if any(&[
+        "available in your country",
+        "geo restrict",
+        "geo-restrict",
+        "blocked it in your country",
+        "ip address is blocked",
+    ]) {
+        "geo_blocked"
+    } else if any(&[
+        "requested format is not available",
+        "no video formats found",
+        "supported filetypes for thumbnail embedding",
+    ]) {
+        "format_unavailable"
+    } else if any(&["unsupported url", "is not a valid url"]) {
+        "unsupported_url"
+    } else if any(&[
+        "unable to extract",
+        "nsig extraction failed",
+        "signature extraction failed",
+        "please report this issue",
+        "latest version",
+        // Python crashes inside an extractor: the site changed under it.
+        "object is not subscriptable",
+        "nonetype",
+    ]) {
+        "extractor_outdated"
+    } else if any(&[
+        "video unavailable",
+        "has been removed",
+        "does not exist",
+        "http error 404",
+        "has been terminated",
+        "this live event will begin",
+        "no video could be found",
+        "is unavailable",
+        "rights expired",
+    ]) {
+        "unavailable"
+    } else if any(&[
+        "unable to download webpage",
+        "timed out",
+        "getaddrinfo",
+        "connection reset",
+        "failed to resolve",
+        "network is unreachable",
+        "no route to host",
+        "urlopen error",
+        "ssl:",
+        "connection refused",
+        "remote end closed",
+        "connection aborted",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "winerror 10054",
+        "winerror 10060",
+        "winerror 10065",
+        "eof occurred in violation of protocol",
+        "incompleteread",
+        "content too short",
+        "giving up after",
+        "download stalled",
+    ]) {
+        "network"
+    } else {
+        "unknown"
+    }
+}
+
+/// Per-download choices stored with the row (JSON in `downloads.options`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DownloadOptions {
+    /// Only download this time range, e.g. `"1:30-2:45"` (yt-dlp --download-sections).
+    pub section: Option<String>,
+    /// Folder under the download directory (playlist name), already sanitized.
+    pub subfolder: Option<String>,
+    /// Position in the playlist, used as a file name prefix (`03 - Title`).
+    pub index: Option<usize>,
+    /// Live stream: record from its beginning (`--live-from-start`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live_from_start: bool,
+    /// Scheduled stream / premiere: wait until it starts (`--wait-for-video`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_video: bool,
+    /// Live stream: also save the chat (`.live_chat.json`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_chat: bool,
+    /// Live stream: cut the finished recording into parts of N minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_minutes: Option<u32>,
+}
+
+impl DownloadOptions {
+    /// yt-dlp arguments for the live choices.
+    pub fn live_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.wait_for_video {
+            // Check again every 1–5 minutes until the stream begins.
+            args.push("--wait-for-video".to_string());
+            args.push("60-300".to_string());
+        }
+        if self.live_from_start {
+            args.push("--live-from-start".to_string());
+        }
+        args
+    }
+}
+
+impl DownloadOptions {
+    pub fn from_json(s: &str) -> Self {
+        if s.trim().is_empty() {
+            Self::default()
+        } else {
+            serde_json::from_str(s).unwrap_or_default()
+        }
+    }
+    pub fn to_json(&self) -> String {
+        if *self == Self::default() {
+            String::new()
+        } else {
+            serde_json::to_string(self).unwrap_or_default()
+        }
+    }
+}
+
+/// Validate a trim range typed by the user: `start-end`, each `S`, `M:SS` or
+/// `H:MM:SS`, with end after start. Returns the normalized range.
+pub fn parse_section(input: &str) -> Result<String, String> {
+    fn secs(part: &str) -> Option<u32> {
+        let nums: Vec<u32> = part.trim().split(':').map(|p| p.parse::<u32>().ok()).collect::<Option<_>>()?;
+        match nums.as_slice() {
+            [s] => Some(*s),
+            [m, s] if *s < 60 => Some(m * 60 + s),
+            [h, m, s] if *m < 60 && *s < 60 => Some(h * 3600 + m * 60 + s),
+            _ => None,
+        }
+    }
+    let (a, b) = input
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| "Use the form start-end, e.g. 1:30-2:45".to_string())?;
+    let (start, end) = (
+        secs(a).ok_or_else(|| format!("Invalid start time: {}", a.trim()))?,
+        secs(b).ok_or_else(|| format!("Invalid end time: {}", b.trim()))?,
+    );
+    if end <= start {
+        return Err("End time must be after start time".to_string());
+    }
+    Ok(format!("{}-{}", a.trim(), b.trim()))
+}
+
+/// Make a user/site provided name safe as ONE folder name on every OS.
+pub fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let short: String = trimmed.chars().take(100).collect();
+    if short.is_empty() || short == ".." {
+        "Playlist".to_string()
+    } else {
+        short
+    }
+}
+
+/// Build the yt-dlp `-o` template from the folder layout setting and the
+/// download's own options. `%` in user-provided parts is escaped.
+pub fn build_output_template(
+    download_dir: &str,
+    layout: &str,
+    opts: &DownloadOptions,
+    file_suffix: &str,
+) -> String {
+    let esc = |s: &str| s.replace('%', "%%");
+    let mut path = download_dir.trim_end_matches(['/', '\\']).to_string();
+    if let Some(folder) = opts.subfolder.as_deref().filter(|f| !f.is_empty()) {
+        path.push('/');
+        path.push_str(&esc(folder));
+    } else if layout == "channel" {
+        path.push_str("/%(uploader,channel|Unknown)s");
+    }
+    let prefix = opts.index.map(|i| format!("{:02} - ", i)).unwrap_or_default();
+    let section_tag = opts
+        .section
+        .as_deref()
+        .map(|s| format!(" [{}]", s.replace(':', ".")))
+        .unwrap_or_default();
+    format!(
+        "{}/{}%(title)s{}{}.%(ext)s",
+        path,
+        esc(&prefix),
+        esc(file_suffix),
+        esc(&section_tag)
+    )
+}
+
+/// Whether `--embed-thumbnail` is safe for this format choice.
+///
+/// yt-dlp fails the whole download ("Supported filetypes for thumbnail
+/// embedding are: mp3, mkv/mka, ogg/opus/flac, m4a/mp4/m4v/mov") when the
+/// output is e.g. a single WEBM stream picked in the quality dialog. Only
+/// embed when the container is guaranteed: quality keywords (merged into mp4
+/// or extracted audio) and merged raw selectors (`137+140` → mp4).
+pub fn can_embed_thumbnail(format_id: Option<&str>, default_quality: &str) -> bool {
+    let raw = format_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_quality)
+        .trim()
+        .to_lowercase();
+    matches!(
+        raw.as_str(),
+        "" | "best" | "4k" | "2160" | "2160p" | "1440" | "1440p" | "1080" | "1080p" | "720"
+            | "720p" | "480" | "480p" | "360" | "360p" | "audio" | "bestaudio"
+    ) || raw.contains('+')
+}
+
+/// Filename suffix that keeps different qualities of the same video apart.
+///
+/// Without it every quality is saved as `Title.mp4`; with `--continue`
+/// yt-dlp then treats the existing file as "already downloaded" and silently
+/// returns the old file instead of the quality the user picked.
+/// Default/best keeps the plain name (backwards compatible).
+pub fn quality_file_suffix(format_id: Option<&str>, default_quality: &str) -> String {
+    let raw = format_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_quality)
+        .trim()
+        .to_lowercase();
+    let tag = match raw.as_str() {
+        "" | "best" => return String::new(),
+        "4k" | "2160" | "2160p" => "2160p".to_string(),
+        "audio" | "bestaudio" => return String::new(), // extension (.m4a/.opus) already differs
+        other => other
+            .chars()
+            .map(|ch| match ch {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '[' | ']' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect(),
+    };
+    format!(" [{}]", tag)
+}
+
+/// Keep the last few stderr lines of yt-dlp so failures carry a real reason.
+fn summarize_stderr(lines: &std::collections::VecDeque<String>) -> String {
+    // Prefer explicit "ERROR:" lines, they are what the user needs to see.
+    let errors: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("ERROR"))
+        .map(|l| l.as_str())
+        .collect();
+    let picked: Vec<&str> = if errors.is_empty() {
+        lines.iter().rev().take(3).rev().map(|l| l.as_str()).collect()
+    } else {
+        errors.into_iter().rev().take(2).rev().collect()
+    };
+    picked.join("\n").trim().to_string()
 }
 
 /// Run yt-dlp download with progress reporting
+#[allow(clippy::too_many_arguments)]
 pub async fn run_download(
     ytdlp: &str,
     ffmpeg: &str,
     url: &str,
-    output_dir: &str,
-    format_id: Option<&str>,
+    output_template: &str,
+    format_args: &[String],
     extra_args: &[String],
     progress_tx: tokio::sync::mpsc::Sender<DownloadProgress>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     download_id: String,
 ) -> AppResult<String> {
-    let output_template = format!("{}/%(title)s.%(ext)s", output_dir);
+    let output_template = output_template.to_string();
 
     // For --ffmpeg-location: on Android with bundled .so files, create symlinks
     // from libffmpeg.so -> ffmpeg so yt-dlp can find them by standard name
@@ -859,37 +1342,10 @@ pub async fn run_download(
         }
     };
 
-    let mut args = vec![
-        "--newline".to_string(),
-        "--progress".to_string(),
-        "--no-warnings".to_string(),
-        "--ffmpeg-location".to_string(),
-        ffmpeg_location,
-        "-o".to_string(),
-        output_template.clone(),
-        "--print".to_string(),
-        "after_move:filepath".to_string(),
-    ];
+    let mut args = vec!["--ffmpeg-location".to_string(), ffmpeg_location];
+    args.extend(base_download_args(&output_template));
 
-    // Enable partial download resume (yt-dlp supports continuing partial files)
-    args.push("--continue".to_string());
-
-    if let Some(fid) = format_id {
-        if fid == "best" {
-            args.push("-f".to_string());
-            args.push("bestvideo+bestaudio/best".to_string());
-        } else {
-            args.push("-f".to_string());
-            args.push(fid.to_string());
-        }
-    } else {
-        args.push("-f".to_string());
-        args.push("bestvideo+bestaudio/best".to_string());
-    }
-
-    // Merge audio+video when separate streams
-    args.push("--merge-output-format".to_string());
-    args.push("mp4".to_string());
+    args.extend(format_args.iter().cloned());
 
     for extra in extra_args {
         args.push(extra.clone());
@@ -897,12 +1353,20 @@ pub async fn run_download(
     args.push(url.to_string());
 
     log::info!("[run_download] Starting yt-dlp: {} {}", ytdlp, args.join(" "));
-    log::info!("[run_download] Output dir: {}", output_dir);
+    log::info!("[run_download] Output template: {}", output_template);
 
-    let mut child = create_hidden_command(ytdlp)
+    let mut command = create_hidden_command(ytdlp);
+    command
         .args(&args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        // Never leave an orphaned yt-dlp behind if this task is dropped.
+        .kill_on_drop(true);
+    // Own process group so cancel can stop yt-dlp AND the ffmpeg it spawned.
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command
         .spawn()
         .map_err(|e| {
             let error_code = e.raw_os_error().unwrap_or(0);
@@ -921,43 +1385,116 @@ pub async fn run_download(
 
     let stdout = child.stdout.take()
         .ok_or_else(|| AppError::Download("Failed to capture yt-dlp stdout".to_string()))?;
+    let stderr = child.stderr.take()
+        .ok_or_else(|| AppError::Download("Failed to capture yt-dlp stderr".to_string()))?;
     let id = download_id.clone();
+    let activity = std::sync::Arc::new(Activity::new());
+    let out_activity = activity.clone();
+    let err_activity = activity.clone();
 
-    // Capture output file path from stdout
-    let output_path = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
-    let output_path_clone = output_path.clone();
-
-    // Read stdout for progress
-    let progress_handle = tokio::spawn(async move {
+    // Read stdout for progress. The task returns the final output path once
+    // stdout closes, so the last `after_move:filepath` line is never lost.
+    let stdout_handle = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
+        let activity = out_activity;
+        let mut lines = BufReader::new(stdout).lines();
+        let mut output_path = String::new();
+        let mut post_processing = false;
+        let mut tracker = ProgressTracker::default();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(progress) = parse_ytdlp_progress(&line) {
+            activity.touch();
+            if tracker.observe_layout(&line) {
+                if tracker.live {
+                    let _ = progress_tx
+                        .send(DownloadProgress {
+                            id: id.clone(),
+                            progress: 0.0,
+                            speed: String::new(),
+                            eta: String::new(),
+                            status: "recording".to_string(),
+                        })
+                        .await;
+                }
+                continue;
+            }
+            if tracker.live && !post_processing {
+                // Recording: report the size so far instead of a percentage
+                // (sent in `eta`, which the UI shows as text).
+                if let Some((size, speed)) = parse_live_progress(&line) {
+                    activity.arm(true);
+                    let _ = progress_tx
+                        .send(DownloadProgress {
+                            id: id.clone(),
+                            progress: 0.0,
+                            speed,
+                            eta: size,
+                            status: "recording".to_string(),
+                        })
+                        .await;
+                    continue;
+                }
+            }
+            if let Some((overall, speed, eta)) = tracker.observe_progress(&line) {
+                activity.arm(true);
                 let _ = progress_tx
                     .send(DownloadProgress {
                         id: id.clone(),
-                        progress: progress.0,
-                        speed: progress.1,
-                        eta: progress.2,
+                        progress: overall,
+                        speed,
+                        eta,
                         status: "downloading".to_string(),
                     })
                     .await;
             }
+            let entering_post_processing =
+                tracker.all_streams_done() || is_post_processing_line(&line);
+            if !post_processing && entering_post_processing {
+                post_processing = true;
+                // ffmpeg merging prints nothing for a while: not a stall.
+                activity.arm(false);
+                let _ = progress_tx
+                    .send(DownloadProgress {
+                        id: id.clone(),
+                        progress: 100.0,
+                        speed: String::new(),
+                        eta: String::new(),
+                        status: "merging".to_string(),
+                    })
+                    .await;
+            }
             if let Some(found_path) = extract_output_file_path_from_line(&line) {
-                let mut path = output_path_clone.lock().await;
-                *path = found_path;
+                output_path = found_path;
             }
         }
+        output_path
+    });
+
+    // Drain stderr continuously: an unread pipe fills up and blocks yt-dlp forever.
+    // Keep only the tail so error messages can be surfaced to the user.
+    let stderr_handle = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(stderr).lines();
+        let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            err_activity.touch();
+            if line.trim().is_empty() {
+                continue;
+            }
+            if tail.len() >= 20 {
+                tail.pop_front();
+            }
+            tail.push_back(line);
+        }
+        tail
     });
 
     // Wait for completion or cancellation
     tokio::select! {
         result = child.wait() => {
-            progress_handle.abort();
+            let file_path = stdout_handle.await.unwrap_or_default();
+            let stderr_tail = stderr_handle.await.unwrap_or_default();
             match result {
                 Ok(status) if status.success() => {
-                    let file_path = output_path.lock().await.clone();
                     if file_path.is_empty() {
                         Ok(download_id)
                     } else {
@@ -965,16 +1502,418 @@ pub async fn run_download(
                     }
                 }
                 Ok(status) => {
-                    Err(AppError::Download(format!("yt-dlp exited with code: {}", status)))
+                    let reason = summarize_stderr(&stderr_tail);
+                    if reason.is_empty() {
+                        Err(AppError::Download(format!("yt-dlp exited with code: {}", status)))
+                    } else {
+                        Err(AppError::Download(reason))
+                    }
                 }
                 Err(e) => Err(AppError::Download(format!("yt-dlp process error: {}", e))),
             }
         }
         _ = wait_for_cancel(cancel_rx) => {
-            let _ = child.kill().await;
-            Err(AppError::Download("Download cancelled".to_string()))
+            kill_process_tree(&mut child).await;
+            stdout_handle.abort();
+            stderr_handle.abort();
+            Err(AppError::Cancelled)
+        }
+        idle = activity.wait_for_stall() => {
+            // No data for a long time (dead socket after sleep, Wi-Fi switch):
+            // stop yt-dlp and report a network error, so the download waits
+            // for the network and continues from the partial file.
+            log::warn!("[run_download] {}: no data for {} s, restarting", download_id, idle.as_secs());
+            kill_process_tree(&mut child).await;
+            stdout_handle.abort();
+            stderr_handle.abort();
+            Err(AppError::Download(format!(
+                "ERROR: download stalled: no data for {} s",
+                idle.as_secs()
+            )))
         }
     }
+}
+
+/// How long a running download may receive nothing before it is restarted.
+static STALL_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(90_000);
+/// Right after the computer wakes up, a silent download is restarted sooner.
+const STALL_AFTER_WAKE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Counts system wake-ups seen by [`watch_for_sleep`].
+static WAKE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notices that the computer slept: a 5 s timer that returns much later by
+/// the wall clock means the system was suspended. Runs for the app's life.
+pub async fn watch_for_sleep() {
+    use std::time::{Duration, SystemTime};
+    loop {
+        let before = SystemTime::now();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let gap = SystemTime::now().duration_since(before).unwrap_or_default();
+        if slept(gap) {
+            WAKE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            log::info!("[download] system woke up after about {} s", gap.as_secs());
+        }
+    }
+}
+
+/// Whether a 5 s timer that took `gap` by the wall clock spanned a sleep.
+fn slept(gap: std::time::Duration) -> bool {
+    gap > std::time::Duration::from_secs(30)
+}
+
+/// When yt-dlp last printed something, and whether silence counts as a stall
+/// (only while data is being downloaded, not before the start or while merging).
+struct Activity {
+    last: std::sync::Mutex<std::time::Instant>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            last: std::sync::Mutex::new(std::time::Instant::now()),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = std::time::Instant::now();
+        }
+    }
+
+    fn arm(&self, on: bool) {
+        self.armed.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Resolves with the silence length once the download has stalled.
+    async fn wait_for_stall(&self) -> std::time::Duration {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let mut wakes = WAKE_COUNT.load(Ordering::SeqCst);
+        let mut woke_at: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now_wakes = WAKE_COUNT.load(Ordering::SeqCst);
+            if now_wakes != wakes {
+                wakes = now_wakes;
+                woke_at = Some(Instant::now());
+            }
+            let last = self.last.lock().map(|l| *l).unwrap_or_else(|_| Instant::now());
+            let timeout = Duration::from_millis(STALL_TIMEOUT_MS.load(Ordering::SeqCst));
+            if let Some(idle) = stall_due(
+                self.armed.load(Ordering::SeqCst),
+                last,
+                woke_at,
+                Instant::now(),
+                timeout,
+            ) {
+                return idle;
+            }
+        }
+    }
+}
+
+/// The silence length when a download counts as stalled: no output for
+/// `timeout`, or for a short while after a wake-up with nothing since.
+fn stall_due(
+    armed: bool,
+    last: std::time::Instant,
+    woke_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    timeout: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if !armed {
+        return None;
+    }
+    let idle = now.saturating_duration_since(last);
+    if idle >= timeout {
+        return Some(idle);
+    }
+    if let Some(woke) = woke_at {
+        if last < woke && now.saturating_duration_since(woke) >= STALL_AFTER_WAKE {
+            return Some(idle);
+        }
+    }
+    None
+}
+
+/// Arguments every download uses (desktop and Android): progress lines,
+/// output template, final path + stream layout prints, resume, single item.
+pub fn base_download_args(output_template: &str) -> Vec<String> {
+    vec![
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-warnings".to_string(),
+        "-o".to_string(),
+        output_template.to_string(),
+        "--print".to_string(),
+        "after_move:filepath".to_string(),
+        // Stream layout for an overall progress bar (video+audio are downloaded
+        // one after another, each going 0→100 %). Printed once before download.
+        "--print".to_string(),
+        format!("before_dl:{}", STREAMS_PRINT_TEMPLATE),
+        "--no-simulate".to_string(),
+        // Enable partial download resume (yt-dlp supports continuing partial files)
+        "--continue".to_string(),
+        // A dead connection fails in 30 s instead of hanging (custom flags,
+        // added later, still override this).
+        "--socket-timeout".to_string(),
+        "30".to_string(),
+        // Single-item downloads must never expand into a whole playlist.
+        "--no-playlist".to_string(),
+    ]
+}
+
+/// Video metadata through whichever yt-dlp this platform uses
+/// (embedded plugin on Android when available, executable elsewhere).
+pub async fn video_info_for(app: &tauri::AppHandle, url: &str) -> AppResult<VideoInfo> {
+    #[cfg(target_os = "android")]
+    if crate::android_ytdl::is_ready(app).await {
+        return crate::android_ytdl::video_info(app, url).await;
+    }
+    let ytdlp = get_ytdlp_path(app);
+    fetch_video_info(&ytdlp, url, &crate::cookies::cookie_args_for(app)).await
+}
+
+pub async fn playlist_info_for(app: &tauri::AppHandle, url: &str) -> AppResult<PlaylistInfo> {
+    #[cfg(target_os = "android")]
+    if crate::android_ytdl::is_ready(app).await {
+        return crate::android_ytdl::playlist_info(app, url).await;
+    }
+    let ytdlp = get_ytdlp_path(app);
+    fetch_playlist_info(&ytdlp, url, &crate::cookies::cookie_args_for(app)).await
+}
+
+/// Marker + template printed by yt-dlp before the download starts:
+/// `YTDL_STREAMS <id0> <size0> <id1> <size1>` (missing values print as `NA`).
+const STREAMS_MARKER: &str = "YTDL_STREAMS";
+const STREAMS_PRINT_TEMPLATE: &str = "YTDL_STREAMS %(requested_formats.0.format_id|NA)s \
+%(requested_formats.0.filesize,requested_formats.0.filesize_approx|NA)s \
+%(requested_formats.1.format_id|NA)s \
+%(requested_formats.1.filesize,requested_formats.1.filesize_approx|NA)s \
+%(is_live|NA)s";
+
+/// Turns yt-dlp's per-stream progress (video 0→100 %, then audio 0→100 %)
+/// into one monotonic 0→100 % value for the whole download.
+///
+/// Because we always pass `--print`, yt-dlp runs in quiet mode: it prints NO
+/// `[download] Destination:` or `[Merger]` lines, only progress lines. The one
+/// reliable stream boundary is the completion line
+/// `[download] 100% of 218.53KiB in 00:00:00 at 1.77MiB/s`.
+#[derive(Debug)]
+pub struct ProgressTracker {
+    /// Share of the total for each stream; sums to 1.0.
+    weights: Vec<f64>,
+    stream: usize,
+    /// The current stream printed its completion line.
+    stream_done: bool,
+    /// Last raw percentage within the current stream (to detect a reset).
+    stream_pct: f64,
+    last: f64,
+    /// The video is a live stream being recorded (no total size, no %).
+    pub live: bool,
+}
+
+impl Default for ProgressTracker {
+    fn default() -> Self {
+        Self { weights: vec![1.0], stream: 0, stream_done: false, stream_pct: 0.0, last: 0.0, live: false }
+    }
+}
+
+impl ProgressTracker {
+    /// Handles the layout marker line. Returns `true` when the line was the
+    /// internal marker (it must not reach the UI or be taken for a file path).
+    pub fn observe_layout(&mut self, line: &str) -> bool {
+        let Some(rest) = line.trim().strip_prefix(STREAMS_MARKER) else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let size = |i: usize| parts.get(i).and_then(|s| s.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        self.live = parts.get(4).is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let has_second = parts.get(2).is_some_and(|s| *s != "NA");
+        self.weights = if has_second {
+            match (size(1), size(3)) {
+                (Some(a), Some(b)) => vec![a / (a + b), b / (a + b)],
+                // Sizes unknown: video is usually ~90 % of the bytes.
+                _ => vec![0.9, 0.1],
+            }
+        } else {
+            vec![1.0]
+        };
+        true
+    }
+
+    /// Parses a progress line and returns the overall percentage (never decreasing).
+    pub fn observe_progress(&mut self, line: &str) -> Option<(f64, String, String)> {
+        let (pct, speed, eta) = parse_ytdlp_progress(line)?;
+        let last_stream = self.weights.len() - 1;
+
+        // A new stream starts after a completion line, or (fallback) when the
+        // percentage clearly resets.
+        if self.stream < last_stream && (self.stream_done || pct + 5.0 < self.stream_pct) {
+            self.stream += 1;
+            self.stream_done = false;
+        }
+        self.stream_pct = pct;
+        if pct >= 100.0 && is_completion_line(line) {
+            self.stream_done = true;
+        }
+
+        let before: f64 = self.weights[..self.stream].iter().sum();
+        let overall = ((before + self.weights[self.stream] * pct / 100.0) * 100.0).clamp(0.0, 100.0);
+        self.last = self.last.max(overall);
+        Some((self.last, speed, eta))
+    }
+
+    /// Every expected stream has finished downloading: yt-dlp is now merging /
+    /// embedding (in quiet mode this is the only way to know).
+    pub fn all_streams_done(&self) -> bool {
+        self.stream_done && self.stream == self.weights.len() - 1
+    }
+}
+
+/// `[download] 100% of 218.53KiB in 00:00:00 at 1.77MiB/s`
+fn is_completion_line(line: &str) -> bool {
+    let l = line.trim();
+    l.starts_with("[download]") && l.contains("% of") && l.contains(" in ") && !l.contains("ETA")
+}
+
+/// yt-dlp post-processing steps run after the byte download hits 100 %.
+pub fn is_post_processing_line(line: &str) -> bool {
+    let l = line.trim_start();
+    l.starts_with("[Merger]")
+        || l.starts_with("[ExtractAudio]")
+        || l.starts_with("[EmbedThumbnail]")
+        || l.starts_with("[Metadata]")
+        || l.starts_with("[VideoConvertor]")
+        || l.starts_with("[VideoRemuxer]")
+}
+
+/// Stop yt-dlp together with its children (ffmpeg merger / post-processors).
+/// Killing only the parent leaves ffmpeg running and the output file locked.
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let _ = create_hidden_command("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+        #[cfg(unix)]
+        {
+            // Negative PID = the whole process group created with process_group(0).
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", pid)])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// How many times one download waits for the network and continues.
+pub const MAX_NETWORK_RETRIES: u32 = 8;
+
+/// Delay before checking the network again after the `attempt`-th failure:
+/// 10 s, 20 s, 40 s, then once a minute.
+pub fn network_backoff(attempt: u32) -> std::time::Duration {
+    let secs = 10u64.saturating_mul(1 << attempt.saturating_sub(1).min(3));
+    std::time::Duration::from_secs(secs.min(60))
+}
+
+/// What [`run_with_network_retries`] reports between attempts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RetryEvent {
+    /// The `n`-th network failure: waiting for the network.
+    Waiting(u32),
+    /// The network is back: the next attempt starts.
+    Resumed,
+}
+
+/// Runs `attempt` and, after each network error, waits with `wait(n)` and
+/// runs it again (at most [`MAX_NETWORK_RETRIES`] times). `wait` returns
+/// `false` when the download was paused or cancelled meanwhile.
+pub async fn run_with_network_retries<A, AF, W, WF, E, EF>(
+    mut attempt: A,
+    mut wait: W,
+    mut event: E,
+) -> AppResult<String>
+where
+    A: FnMut() -> AF,
+    AF: std::future::Future<Output = AppResult<String>>,
+    W: FnMut(u32) -> WF,
+    WF: std::future::Future<Output = bool>,
+    E: FnMut(RetryEvent) -> EF,
+    EF: std::future::Future<Output = ()>,
+{
+    let mut retries = 0u32;
+    loop {
+        let res = attempt().await;
+        let retry = match &res {
+            Err(AppError::Download(msg)) => {
+                classify_download_error(msg) == "network" && retries < MAX_NETWORK_RETRIES
+            }
+            _ => false,
+        };
+        if !retry {
+            return res;
+        }
+        retries += 1;
+        event(RetryEvent::Waiting(retries)).await;
+        if !wait(retries).await {
+            return Err(AppError::Cancelled);
+        }
+        event(RetryEvent::Resumed).await;
+    }
+}
+
+/// Whether the internet answers (YouTube or Cloudflare, port 443).
+pub async fn network_available() -> bool {
+    use std::time::Duration;
+    for host in [("www.youtube.com", 443u16), ("1.1.1.1", 443u16)] {
+        let connect = tokio::net::TcpStream::connect(host);
+        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), connect).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Waits after a network error until the internet is back (at most 30 min).
+/// Returns `false` when the download was paused or cancelled meanwhile.
+pub async fn wait_for_network(attempt: u32, cancel_rx: tokio::sync::watch::Receiver<bool>) -> bool {
+    use std::time::{Duration, Instant};
+    let sleep = |d: Duration| {
+        let rx = cancel_rx.clone();
+        async move {
+            tokio::select! {
+                _ = tokio::time::sleep(d) => true,
+                _ = wait_for_cancel(rx) => false,
+            }
+        }
+    };
+    if !sleep(network_backoff(attempt)).await {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30 * 60);
+    while !network_available().await && Instant::now() < deadline {
+        if !sleep(Duration::from_secs(5)).await {
+            return false;
+        }
+    }
+    !*cancel_rx.borrow()
+}
+
+/// Resolve a future once the cancel flag flips to `true`.
+pub async fn wait_until_cancelled(rx: tokio::sync::watch::Receiver<bool>) {
+    wait_for_cancel(rx).await
 }
 
 async fn wait_for_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
@@ -986,9 +1925,9 @@ async fn wait_for_cancel(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-fn extract_output_file_path_from_line(line: &str) -> Option<String> {
+pub fn extract_output_file_path_from_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with(STREAMS_MARKER) {
         return None;
     }
 
@@ -1028,6 +1967,24 @@ fn extract_output_file_path_from_line(line: &str) -> Option<String> {
 }
 
 /// Parse yt-dlp progress line like "[download]  50.0% of ~100MiB at 5.00MiB/s ETA 00:10"
+/// A live recording's progress line has no percentage:
+/// `[download]   12.30MiB at  1.20MiB/s (00:01:05)` → (`12.30MiB`, `1.20MiB/s`).
+pub fn parse_live_progress(line: &str) -> Option<(String, String)> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"\[download\]\s+~?\s*(\d+(?:\.\d+)?\s?[KMGT]?i?B)(?:\s+at\s+(\S+))?").unwrap()
+    });
+    let cap = re.captures(line)?;
+    let size = cap.get(1)?.as_str().replace(' ', "");
+    let speed = cap
+        .get(2)
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.starts_with("Unknown"))
+        .unwrap_or_default();
+    Some((size, speed))
+}
+
 fn parse_ytdlp_progress(line: &str) -> Option<(f64, String, String)> {
     use std::sync::OnceLock;
 
@@ -1061,4 +2018,600 @@ fn parse_ytdlp_progress(line: &str) -> Option<(f64, String, String)> {
         .unwrap_or_default();
 
     Some((progress, speed, eta))
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn quality_keywords_map_to_capped_selectors() {
+        let (args, audio) = resolve_format_args(Some("1080p"), "best");
+        assert!(!audio);
+        assert_eq!(args[0], "-f");
+        assert!(args[1].starts_with("bestvideo[height<=1080]"));
+        assert!(args.contains(&"--merge-output-format".to_string()));
+    }
+
+    #[test]
+    fn audio_keyword_extracts_audio() {
+        let (args, audio) = resolve_format_args(Some("bestaudio"), "best");
+        assert!(audio);
+        assert_eq!(args, vec!["-f", "bestaudio/best", "-x"]);
+    }
+
+    #[test]
+    fn missing_format_uses_default_quality() {
+        let (args, _) = resolve_format_args(None, "720p");
+        assert!(args[1].starts_with("bestvideo[height<=720]"));
+        let (args, _) = resolve_format_args(Some("  "), "best");
+        assert_eq!(args[1], "bestvideo+bestaudio/best");
+    }
+
+    #[test]
+    fn different_qualities_get_different_file_names() {
+        assert_eq!(quality_file_suffix(None, "best"), "");
+        assert_eq!(quality_file_suffix(Some("best"), "1080p"), "");
+        assert_eq!(quality_file_suffix(None, "1080p"), " [1080p]");
+        assert_eq!(quality_file_suffix(Some("4k"), "best"), " [2160p]");
+        assert_eq!(quality_file_suffix(Some("137+140"), "best"), " [137+140]");
+        assert_eq!(quality_file_suffix(Some("bestvideo[height<=720]/best"), "best"), " [bestvideo_height_=720__best]");
+        assert_eq!(quality_file_suffix(Some("audio"), "best"), "");
+    }
+
+    #[test]
+    fn thumbnail_embedding_only_for_safe_containers() {
+        assert!(can_embed_thumbnail(None, "best"));
+        assert!(can_embed_thumbnail(Some("1080p"), "best"));
+        assert!(can_embed_thumbnail(Some("audio"), "best"));
+        assert!(can_embed_thumbnail(Some("137+140"), "best"));
+        // single raw stream (e.g. 240p WEBM from the dialog) → may not support it
+        assert!(!can_embed_thumbnail(Some("242"), "best"));
+    }
+
+    #[test]
+    fn output_template_layouts() {
+        let none = DownloadOptions::default();
+        assert_eq!(build_output_template("D:/dl/", "flat", &none, ""), "D:/dl/%(title)s.%(ext)s");
+        assert_eq!(
+            build_output_template("D:/dl", "channel", &none, " [1080p]"),
+            "D:/dl/%(uploader,channel|Unknown)s/%(title)s [1080p].%(ext)s"
+        );
+        let pl = DownloadOptions { subfolder: Some("My 100% list".into()), index: Some(3), ..Default::default() };
+        assert_eq!(
+            build_output_template("D:/dl", "channel", &pl, ""),
+            "D:/dl/My 100%% list/03 - %(title)s.%(ext)s"
+        );
+        let trim = DownloadOptions { section: Some("1:30-2:45".into()), ..Default::default() };
+        assert_eq!(build_output_template("D:/dl", "flat", &trim, ""), "D:/dl/%(title)s [1.30-2.45].%(ext)s");
+    }
+
+    #[test]
+    fn sections_are_validated() {
+        assert_eq!(parse_section(" 1:30 - 2:45 ").unwrap(), "1:30-2:45");
+        assert_eq!(parse_section("90-120").unwrap(), "90-120");
+        assert!(parse_section("1:00:00-1:30:00").is_ok());
+        assert!(parse_section("2:00-1:00").is_err());
+        assert!(parse_section("1:75-2:00").is_err());
+        assert!(parse_section("abc").is_err());
+        assert!(parse_section("--exec").is_err());
+    }
+
+    #[test]
+    fn folder_names_are_sanitized_and_options_roundtrip() {
+        assert_eq!(sanitize_folder_name("A/B: C?"), "A_B_ C_");
+        assert_eq!(sanitize_folder_name("  ..  "), "Playlist");
+        assert_eq!(sanitize_folder_name(&"x".repeat(300)).len(), 100);
+        let o = DownloadOptions { section: Some("1-2".into()), subfolder: None, index: Some(1), ..Default::default() };
+        assert_eq!(DownloadOptions::from_json(&o.to_json()), o);
+        assert_eq!(DownloadOptions::default().to_json(), "");
+        assert_eq!(DownloadOptions::from_json("garbage"), DownloadOptions::default());
+    }
+
+    #[test]
+    fn child_processes_get_tools_dir_first_on_path() {
+        let dir = std::env::temp_dir().join("ytdl-tools-test");
+        set_tools_dir(dir.clone());
+        let cmd = create_hidden_command("yt-dlp");
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+            .expect("PATH is set for child processes");
+        let first = std::env::split_paths(&path).next().unwrap();
+        // OnceLock: another test may have set it first; either way it must lead.
+        assert_eq!(first, TOOLS_DIR.get().unwrap().clone());
+    }
+
+    #[test]
+    fn checksum_files_in_both_formats() {
+        let ps = "\nAlgorithm : SHA256\nHash      : CBA84B26E0DF5AE7F74FC66B86A95B866872A86292EBD84FA1E959927EDD93BF\nPath      : C:\\a\\deno.zip\n";
+        assert_eq!(
+            parse_sha256_file(ps).as_deref(),
+            Some("cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf")
+        );
+        let unix = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  deno.zip";
+        assert_eq!(parse_sha256_file(unix).unwrap().len(), 64);
+        assert_eq!(parse_sha256_file("no hash here"), None);
+        assert!(deno_asset_name().is_some(), "dev machines are supported targets");
+    }
+
+    #[test]
+    fn raw_selector_is_passed_through() {
+        let (args, audio) = resolve_format_args(Some("137+140"), "best");
+        assert!(!audio);
+        assert_eq!(args[1], "137+140");
+    }
+
+    #[test]
+    fn stderr_summary_prefers_error_lines() {
+        let mut tail = std::collections::VecDeque::new();
+        tail.push_back("[youtube] abc: Downloading webpage".to_string());
+        tail.push_back("ERROR: [youtube] abc: Video unavailable".to_string());
+        tail.push_back("some trailing noise".to_string());
+        assert_eq!(summarize_stderr(&tail), "ERROR: [youtube] abc: Video unavailable");
+    }
+
+    #[test]
+    fn progress_line_is_parsed() {
+        let p = parse_ytdlp_progress("[download]  42.5% of ~10.00MiB at  2.00MiB/s ETA 00:05").unwrap();
+        assert!((p.0 - 42.5).abs() < f64::EPSILON);
+        assert_eq!(p.1, "2.00MiB/s");
+        assert_eq!(p.2, "00:05");
+    }
+}
+
+#[cfg(test)]
+mod tracker_and_classify_tests {
+    use super::*;
+
+    // Real output of yt-dlp 2026.11.23 for "Me at the zoo", best video+audio:
+    // quiet mode (because of --print) prints only progress + completion lines.
+    const REAL_QUIET_OUTPUT: &[&str] = &[
+        "YTDL_STREAMS 395 223779 251 252182",
+        "[download]   0.5% of  218.53KiB at  506.31KiB/s ETA 00:00",
+        "[download]  50.0% of  218.53KiB at    2.00MiB/s ETA 00:00",
+        "[download] 100.0% of  218.53KiB at    3.54MiB/s ETA 00:00",
+        "[download] 100% of  218.53KiB in 00:00:00 at 1.77MiB/s",
+        "[download]   0.4% of  246.27KiB at  325.29KiB/s ETA 00:00",
+        "[download]  50.0% of  246.27KiB at    3.00MiB/s ETA 00:00",
+        "[download] 100.0% of  246.27KiB at    5.80MiB/s ETA 00:00",
+        "[download] 100% of  246.27KiB in 00:00:00 at 2.89MiB/s",
+    ];
+
+    #[test]
+    fn real_quiet_output_gives_monotonic_weighted_progress() {
+        let mut t = ProgressTracker::default();
+        let mut seen = Vec::new();
+        for line in REAL_QUIET_OUTPUT {
+            if t.observe_layout(line) {
+                continue;
+            }
+            seen.push(t.observe_progress(line).unwrap().0);
+        }
+        let w0 = 223779.0 / (223779.0 + 252182.0) * 100.0; // ≈ 47 %
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "went backwards: {seen:?}");
+        assert!((seen[3] - w0).abs() < 0.01, "video done = video share: {seen:?}");
+        assert!((seen[5] - (w0 + (100.0 - w0) * 0.5)).abs() < 0.01, "audio half-way: {seen:?}");
+        assert!((seen.last().unwrap() - 100.0).abs() < 0.01);
+        assert!(t.all_streams_done(), "merging must be detected after the last stream");
+    }
+
+    #[test]
+    fn merging_is_not_signalled_after_the_first_stream() {
+        let mut t = ProgressTracker::default();
+        for line in &REAL_QUIET_OUTPUT[..5] {
+            if !t.observe_layout(line) {
+                t.observe_progress(line);
+            }
+        }
+        assert!(!t.all_streams_done());
+    }
+
+    #[test]
+    fn unknown_sizes_use_default_split_and_single_stream_is_identity() {
+        let mut t = ProgressTracker::default();
+        t.observe_layout("YTDL_STREAMS 137 NA 140 NA");
+        let p = t.observe_progress("[download] 100.0% of 9MiB at 1MiB/s ETA 00:00").unwrap().0;
+        assert!((p - 90.0).abs() < 0.01);
+
+        let mut single = ProgressTracker::default();
+        single.observe_layout("YTDL_STREAMS NA NA NA NA");
+        let p = single.observe_progress("[download]  42.0% of 9MiB at 1MiB/s ETA 00:05").unwrap().0;
+        assert!((p - 42.0).abs() < 0.01);
+        single.observe_progress("[download] 100% of 9MiB in 00:00:03 at 3MiB/s");
+        assert!(single.all_streams_done());
+    }
+
+    #[test]
+    fn percentage_reset_without_completion_line_still_advances() {
+        let mut t = ProgressTracker::default();
+        t.observe_layout("YTDL_STREAMS 1 900 2 100");
+        t.observe_progress("[download]  80.0% of 900B at 1KiB/s ETA 00:01");
+        let p = t.observe_progress("[download]  10.0% of 100B at 1KiB/s ETA 00:01").unwrap().0;
+        assert!((p - 91.0).abs() < 0.01, "{p}");
+    }
+
+    #[test]
+    fn marker_line_is_never_an_output_path() {
+        assert_eq!(extract_output_file_path_from_line("YTDL_STREAMS 1.0 2 x.y NA"), None);
+    }
+
+    #[test]
+    fn errors_are_classified() {
+        let cases = [
+            ("ERROR: [youtube] abc: Sign in to confirm you are not a bot", "auth_required"),
+            ("ERROR: [youtube] abc: Private video. Sign in if you have been granted access", "auth_required"),
+            ("ERROR: unable to download video data: HTTP Error 429: Too Many Requests", "rate_limited"),
+            ("ERROR: [youtube] abc: Video unavailable", "unavailable"),
+            ("ERROR: Requested format is not available. Use --list-formats", "format_unavailable"),
+            ("ERROR: [youtube] abc: nsig extraction failed: You may experience throttling", "extractor_outdated"),
+            ("ERROR: Unsupported URL: https://example.com", "unsupported_url"),
+            ("ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>", "network"),
+            ("ERROR: Postprocessing: ffprobe and ffmpeg not found", "ffmpeg_missing"),
+            ("Failed to spawn yt-dlp: program not found", "ytdlp_missing"),
+            ("ERROR: unable to write data: [Errno 28] No space left on device", "disk"),
+            ("ERROR: The uploader has not made this video available in your country", "geo_blocked"),
+            ("ERROR: [TikTok] 674: Your IP address is blocked from accessing this post", "geo_blocked"),
+            ("ERROR: [Reddit] 6rr: Account authentication is required. Use --cookies-from-browser", "auth_required"),
+            ("ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271 for more info", "cookies_locked"),
+            ("ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927 for more info", "cookies_unreadable"),
+            ("ERROR: could not find firefox cookies database in /home/x/.mozilla", "cookies_unreadable"),
+            ("ERROR: 'cookies.txt' does not look like a Netscape format cookies file", "cookies_unreadable"),
+            ("ERROR: [twitter] 643: No video could be found in this tweet", "unavailable"),
+            ("ERROR: [ArteTV] 109: Video is not available in this language edition of Arte or broadcast rights expired", "unavailable"),
+            ("ERROR: 'NoneType' object is not subscriptable", "extractor_outdated"),
+            ("ERROR: [TikTok] 704: Unable to download webpage: curl: (28) Connection timed out after 20013 milliseconds", "network"),
+            ("ERROR: unable to download video data: <urlopen error [WinError 10054] An existing connection was forcibly closed>", "network"),
+            ("ERROR: fragment 12 not found, unable to continue: Giving up after 10 fragment retries", "network"),
+            ("ERROR: [Errno -3] Temporary failure in name resolution", "network"),
+            ("something weird", "unknown"),
+        ];
+        for (msg, code) in cases {
+            assert_eq!(classify_download_error(msg), code, "{msg}");
+        }
+    }
+
+    #[test]
+    fn live_layout_and_progress_are_recognised() {
+        let mut t = ProgressTracker::default();
+        assert!(t.observe_layout("YTDL_STREAMS 299 NA 140 NA True"));
+        assert!(t.live);
+        assert_eq!(
+            parse_live_progress("[download]   12.30MiB at  1.20MiB/s (00:01:05)"),
+            Some(("12.30MiB".to_string(), "1.20MiB/s".to_string()))
+        );
+        assert_eq!(
+            parse_live_progress("[download] 3.5MiB at Unknown B/s (00:00:04) (frag 3/?)"),
+            Some(("3.5MiB".to_string(), String::new()))
+        );
+        let mut vod = ProgressTracker::default();
+        assert!(vod.observe_layout("YTDL_STREAMS 299 100 140 10 False"));
+        assert!(!vod.live);
+        // Old two-stream layout lines (no live field) still parse.
+        assert!(vod.observe_layout("YTDL_STREAMS 299 100 140 10"));
+        assert!(!vod.live);
+    }
+
+    #[test]
+    fn live_choices_map_to_yt_dlp_flags() {
+        let opts = DownloadOptions { live_from_start: true, wait_for_video: true, ..Default::default() };
+        assert_eq!(opts.live_args(), vec!["--wait-for-video", "60-300", "--live-from-start"]);
+        assert_eq!(DownloadOptions::default().live_args(), Vec::<String>::new());
+        // Unset flags are not stored, so old rows keep an empty options string.
+        assert_eq!(DownloadOptions::default().to_json(), "");
+        let json = DownloadOptions { live_from_start: true, ..Default::default() }.to_json();
+        assert_eq!(DownloadOptions::from_json(&json).live_from_start, true);
+    }
+
+    #[test]
+    fn upcoming_stream_info_keeps_start_time() {
+        let json = serde_json::json!({
+            "id": "abc", "title": "Premiere", "webpage_url": "https://www.youtube.com/watch?v=abc",
+            "live_status": "is_upcoming", "release_timestamp": 1_900_000_000i64
+        });
+        let info = parse_video_info_json(&json).unwrap();
+        assert_eq!(info.live_status.as_deref(), Some("is_upcoming"));
+        assert_eq!(info.release_timestamp, Some(1_900_000_000));
+        assert!(info.formats.is_empty());
+    }
+
+    #[test]
+    fn network_retries_back_off_up_to_a_minute() {
+        let secs: Vec<u64> = (1..=6).map(|a| network_backoff(a).as_secs()).collect();
+        assert_eq!(secs, vec![10, 20, 40, 60, 60, 60]);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_network_stops_on_cancel() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let wait = tokio::spawn(wait_for_network(1, rx));
+        tx.send(true).unwrap();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(2), wait).await;
+        assert_eq!(done.expect("returns quickly").unwrap(), false);
+    }
+}
+
+/// End-to-end tests of `run_download` against a fake yt-dlp script, covering
+/// progress, output-path capture, stderr error reporting and cancellation.
+#[cfg(test)]
+mod run_download_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fake_ytdlp(name: &str, windows_body: &str, unix_body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytdl-test-{}-{}", name, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if cfg!(windows) {
+            let p = dir.join("yt-dlp.cmd");
+            std::fs::write(&p, format!("@echo off\r\n{}", windows_body.replace('\n', "\r\n"))).unwrap();
+            p
+        } else {
+            let p = dir.join("yt-dlp");
+            std::fs::write(&p, format!("#!/bin/sh\n{}", unix_body)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+
+    async fn run(
+        script: &std::path::Path,
+        cancel_after: Option<std::time::Duration>,
+    ) -> (AppResult<String>, Vec<DownloadProgress>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let keep_alive = if let Some(delay) = cancel_after {
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = cancel_tx.send(true);
+            });
+            None
+        } else {
+            Some(cancel_tx)
+        };
+        let out_dir = std::env::temp_dir();
+        let result = run_download(
+            &script.to_string_lossy(),
+            "ffmpeg",
+            "https://www.youtube.com/watch?v=test",
+            &format!("{}/%(title)s.%(ext)s", out_dir.to_string_lossy()),
+            &["-f".to_string(), "best".to_string()],
+            &[],
+            tx,
+            cancel_rx,
+            "id-1".to_string(),
+        )
+        .await;
+        drop(keep_alive);
+        let mut events = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            events.push(e);
+        }
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn reports_overall_progress_and_final_path() {
+        let script = fake_ytdlp(
+            "ok",
+            concat!(
+                "echo YTDL_STREAMS 137 900 140 100\n",
+                "echo [download]  50.0%% of 900B at 1.00KiB/s ETA 00:01\n",
+                "echo [download] 100%% of 900B in 00:00:01 at 1.00KiB/s\n",
+                "echo [download] 100.0%% of 100B at 1.00KiB/s ETA 00:00\n",
+                "echo [download] 100%% of 100B in 00:00:00 at 1.00KiB/s\n",
+                "echo final-output.mp4\n",
+            ),
+            concat!(
+                "echo 'YTDL_STREAMS 137 900 140 100'\n",
+                "echo '[download]  50.0% of 900B at 1.00KiB/s ETA 00:01'\n",
+                "echo '[download] 100% of 900B in 00:00:01 at 1.00KiB/s'\n",
+                "echo '[download] 100.0% of 100B at 1.00KiB/s ETA 00:00'\n",
+                "echo '[download] 100% of 100B in 00:00:00 at 1.00KiB/s'\n",
+                "echo 'final-output.mp4'\n",
+            ),
+        );
+        let (result, events) = run(&script, None).await;
+        assert_eq!(result.unwrap(), "final-output.mp4");
+
+        let downloading: Vec<f64> = events
+            .iter()
+            .filter(|e| e.status == "downloading")
+            .map(|e| e.progress)
+            .collect();
+        assert_eq!(downloading.len(), 4, "{downloading:?}");
+        assert!(
+            downloading.windows(2).all(|w| w[1] >= w[0]),
+            "progress went backwards: {downloading:?}"
+        );
+        assert!((downloading[0] - 45.0).abs() < 0.01);
+        assert!((downloading[1] - 90.0).abs() < 0.01, "{downloading:?}");
+        assert!((downloading[3] - 100.0).abs() < 0.01);
+        assert!(events.iter().any(|e| e.status == "merging"));
+    }
+
+    #[tokio::test]
+    async fn failure_carries_the_yt_dlp_error_line() {
+        let script = fake_ytdlp(
+            "err",
+            concat!(
+                "echo [youtube] test: Downloading webpage\n",
+                "echo ERROR: [youtube] test: Private video 1>&2\n",
+                "exit /b 1\n",
+            ),
+            concat!(
+                "echo '[youtube] test: Downloading webpage'\n",
+                "echo 'ERROR: [youtube] test: Private video' >&2\n",
+                "exit 1\n",
+            ),
+        );
+        let (result, _) = run(&script, None).await;
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("Private video"), "{msg}");
+        assert_eq!(classify_download_error(&msg), "auth_required");
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_the_process_quickly() {
+        let script = fake_ytdlp(
+            "cancel",
+            concat!(
+                "echo [download]   1.0%% of 1MiB at 1KiB/s ETA 10:00\n",
+                "ping -n 30 127.0.0.1 >nul\n",
+            ),
+            concat!(
+                "echo '[download]   1.0% of 1MiB at 1KiB/s ETA 10:00'\n",
+                "sleep 30\n",
+            ),
+        );
+        let started = std::time::Instant::now();
+        let (result, _) = run(&script, Some(std::time::Duration::from_millis(500))).await;
+        assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_download_is_restarted_as_a_network_error() {
+        let script = fake_ytdlp(
+            "stall",
+            concat!(
+                "echo [download]   1.0%% of 1MiB at 1KiB/s ETA 10:00\n",
+                "ping -n 30 127.0.0.1 >nul\n",
+            ),
+            concat!(
+                "echo '[download]   1.0% of 1MiB at 1KiB/s ETA 10:00'\n",
+                "sleep 30\n",
+            ),
+        );
+        STALL_TIMEOUT_MS.store(2_000, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let (result, _) = run(&script, None).await;
+        STALL_TIMEOUT_MS.store(90_000, std::sync::atomic::Ordering::SeqCst);
+        let Err(AppError::Download(msg)) = result else {
+            panic!("expected a stall error, got {result:?}");
+        };
+        assert!(msg.contains("download stalled"), "{msg}");
+        assert_eq!(classify_download_error(&msg), "network");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "took {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_retried_until_it_finishes() {
+        let script = fake_ytdlp(
+            "retry",
+            concat!(
+                "if exist \"%~dp0marker\" (\n",
+                "  echo after-retry.mp4\n",
+                "  exit /b 0\n",
+                ")\n",
+                "type nul > \"%~dp0marker\"\n",
+                "echo [download]  10.0%% of 1MiB at 1KiB/s ETA 10:00\n",
+                "echo ERROR: unable to download video data: [WinError 10054] An existing connection was forcibly closed 1>&2\n",
+                "exit /b 1\n",
+            ),
+            concat!(
+                "d=$(dirname \"$0\")\n",
+                "if [ -f \"$d/marker\" ]; then echo after-retry.mp4; exit 0; fi\n",
+                "touch \"$d/marker\"\n",
+                "echo '[download]  10.0% of 1MiB at 1KiB/s ETA 10:00'\n",
+                "echo 'ERROR: unable to download video data: [Errno 104] Connection reset by peer' >&2\n",
+                "exit 1\n",
+            ),
+        );
+        let mut events = Vec::new();
+        let mut waits = Vec::new();
+        let result = run_with_network_retries(
+            || async { run(&script, None).await.0 },
+            |n| {
+                waits.push(n);
+                async { true }
+            },
+            |e| {
+                events.push(e);
+                async {}
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), "after-retry.mp4");
+        assert_eq!(waits, vec![1]);
+        assert_eq!(events, vec![RetryEvent::Waiting(1), RetryEvent::Resumed]);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn network_error() -> AppResult<String> {
+        Err(AppError::Download("ERROR: [Errno 11001] getaddrinfo failed".into()))
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_the_retry_limit() {
+        let mut attempts = 0;
+        let result = run_with_network_retries(
+            || {
+                attempts += 1;
+                async { network_error() }
+            },
+            |_| async { true },
+            |_| async {},
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Download(_))));
+        assert_eq!(attempts, MAX_NETWORK_RETRIES + 1);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        let mut attempts = 0;
+        let result = run_with_network_retries(
+            || {
+                attempts += 1;
+                async { Err(AppError::Download("ERROR: Video unavailable. This video is private".into())) }
+            },
+            |_| async { true },
+            |_| async {},
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn pausing_while_waiting_stops_the_retries() {
+        let result = run_with_network_retries(|| async { network_error() }, |_| async { false }, |_| async {}).await;
+        assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn stalls_only_count_while_downloading() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let later = |s| t0 + Duration::from_secs(s);
+        let timeout = Duration::from_secs(90);
+        assert_eq!(stall_due(false, t0, None, later(500), timeout), None);
+        assert_eq!(stall_due(true, t0, None, later(60), timeout), None);
+        assert_eq!(stall_due(true, t0, None, later(90), timeout), Some(Duration::from_secs(90)));
+        // Woke up at 20 s with no data since: restart 15 s later.
+        assert_eq!(stall_due(true, t0, Some(later(20)), later(30), timeout), None);
+        assert!(stall_due(true, t0, Some(later(20)), later(35), timeout).is_some());
+        // Data arrived after waking: back to the normal timeout.
+        assert_eq!(stall_due(true, later(25), Some(later(20)), later(40), timeout), None);
+    }
+
+    #[test]
+    fn a_late_timer_means_the_computer_slept() {
+        assert!(!slept(std::time::Duration::from_secs(6)));
+        assert!(slept(std::time::Duration::from_secs(600)));
+    }
 }

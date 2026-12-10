@@ -457,6 +457,7 @@ export function VideoPlayer({
     >
       <div
         ref={containerRef}
+        dir="ltr"
         className="relative bg-black rounded-2xl overflow-hidden shadow-2xl select-none"
         style={{
           width: isShort ? "min(92vw, 420px)" : "min(95vw, 1280px)",
@@ -484,6 +485,7 @@ export function VideoPlayer({
               )}
               <Button
                 size="icon"
+                aria-label={t("player.openInBrowser", "Open in browser")}
                 variant="ghost"
                 className="h-8 w-8 text-white/80 hover:text-white hover:bg-white/10"
                 onClick={() => commands.openExternal(url)}
@@ -493,6 +495,7 @@ export function VideoPlayer({
               </Button>
               <Button
                 size="icon"
+                aria-label={t("common.close", "Close")}
                 variant="ghost"
                 className="h-8 w-8 text-white/80 hover:text-white hover:bg-white/10"
                 onClick={onClose}
@@ -735,7 +738,7 @@ export function VideoPlayer({
                       onDownload();
                     }}
                     className="text-white/70 hover:text-white p-1"
-                    title="Download"
+                    title={t("messages.download")}
                   >
                     <Download className="w-4 h-4" />
                   </button>
@@ -748,7 +751,7 @@ export function VideoPlayer({
                     togglePiP();
                   }}
                   className="text-white/70 hover:text-white p-1"
-                  title="Picture in Picture"
+                  title={t("messages.pip")}
                 >
                   <PictureInPicture2 className="w-4 h-4" />
                 </button>

@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
+import { PageHeader } from "@/components/layout/PageHeader";
 import { useTranslation } from "react-i18next";
-import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { Progress } from "@/components/ui/progress";
 import {
   ExternalLink,
@@ -45,7 +44,7 @@ type UpdateState =
 
 export function AboutPage() {
   const { t } = useTranslation();
-  const [version, setVersion] = useState("3.1.0");
+  const [version, setVersion] = useState("3.2.0");
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateVersion, setUpdateVersion] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -92,10 +91,10 @@ export function AboutPage() {
         toast.success(t("about.upToDate"));
       }
     } catch (err) {
+      // Say so instead of quietly opening the browser: a silent fallback
+      // hid that in-app updates never worked.
       console.error("Update check failed:", err);
       setUpdateState("error");
-      // Fallback: open releases page
-      handleOpenUrl("https://github.com/diorhc/YTDL/releases/latest");
     }
   }, [isDesktop, t]);
 
@@ -137,9 +136,9 @@ export function AboutPage() {
       const { relaunch } = await import("@tauri-apps/plugin-process");
       await relaunch();
     } catch {
-      toast.error("Failed to restart. Please restart the app manually.");
+      toast.error(t("messages.restartFailed"));
     }
-  }, []);
+  }, [t]);
 
   const renderUpdateSection = () => {
     switch (updateState) {
@@ -160,7 +159,7 @@ export function AboutPage() {
               {t("about.updateAvailable")}: v{updateVersion}
             </p>
             <Button size="sm" onClick={handleDownloadAndInstall}>
-              <Download className="w-4 h-4 mr-1.5" />
+              <Download className="w-4 h-4 me-1.5" />
               {t("about.updateDownload")}
             </Button>
           </div>
@@ -189,7 +188,7 @@ export function AboutPage() {
               </span>
             </div>
             <Button size="sm" onClick={handleRestart}>
-              <RefreshCw className="w-4 h-4 mr-1.5" />
+              <RefreshCw className="w-4 h-4 me-1.5" />
               {t("about.updateReady")}
             </Button>
           </div>
@@ -205,16 +204,39 @@ export function AboutPage() {
               </span>
             </div>
             <Button variant="outline" size="sm" onClick={handleCheckUpdate}>
-              <RefreshCw className="w-4 h-4 mr-1.5" />
+              <RefreshCw className="w-4 h-4 me-1.5" />
               {t("about.checkUpdate")}
             </Button>
+          </div>
+        );
+
+      case "error":
+        return (
+          <div className="space-y-2">
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t("about.updateCheckFailed")}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={handleCheckUpdate}>
+                <RefreshCw className="w-4 h-4 me-1.5" />
+                {t("about.checkUpdate")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => handleOpenUrl("https://github.com/diorhc/YTDL/releases/latest")}
+              >
+                <ExternalLink className="w-4 h-4 me-1.5" />
+                {t("about.openReleases")}
+              </Button>
+            </div>
           </div>
         );
 
       default:
         return (
           <Button variant="outline" size="sm" onClick={handleCheckUpdate}>
-            <RefreshCw className="w-4 h-4 mr-1.5" />
+            <RefreshCw className="w-4 h-4 me-1.5" />
             {t("about.checkUpdate")}
           </Button>
         );
@@ -222,87 +244,72 @@ export function AboutPage() {
   };
 
   return (
-    <div className="flex flex-col h-full p-6 items-center">
-      <div className="max-w-lg w-full space-y-6 py-8">
-        {/* App identity */}
-        <div className="flex flex-col items-center text-center space-y-3">
-          <div>
-            <h1 className="text-3xl font-bold tracking-tight">YTDL</h1>
-            <p className="text-muted-foreground text-sm mt-1">
-              {t("about.subtitle")}
+    <div className="flex h-full flex-col">
+      <PageHeader title={t("about.title")} description={t("about.subtitle")} />
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 sm:px-6">
+        <div className="w-full max-w-2xl space-y-4">
+          {/* Version and updates */}
+          <section className="surface flex flex-col gap-3 p-4 sm:p-5">
+            <p className="num text-sm font-medium">
+              {t("about.currentVersion")}:{" "}
+              <span className="text-muted-foreground">{version}</span>
             </p>
-          </div>
-        </div>
-
-        {/* Update check */}
-        <Card>
-          <CardContent className="p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <p className="text-sm font-medium">
-                {t("about.currentVersion")}: {version}
-              </p>
-            </div>
             {renderUpdateSection()}
-          </CardContent>
-        </Card>
+          </section>
 
-        {/* Credits */}
-        <Card>
-          <CardContent className="p-0">
-            <div className="p-4">
-              <p className="text-sm font-medium mb-3">
-                {t("about.credits.title")}
-              </p>
-              <div className="space-y-2">
-                {CREDITS.map((c, i) => (
-                  <div key={c.name}>
-                    <div className="flex items-center justify-between py-1">
-                      <div>
-                        <p className="text-sm font-medium">{c.name}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {t(`about.credits.${c.roleKey}`)}
-                        </p>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => handleOpenUrl(c.url)}
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </Button>
-                    </div>
-                    {i < CREDITS.length - 1 && <Separator />}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </CardContent>
-        </Card>
+          {/* Credits: the whole row opens the project page */}
+          <section className="surface overflow-hidden">
+            <h2 className="px-4 pb-2 pt-4 text-sm font-semibold sm:px-5">
+              {t("about.credits.title")}
+            </h2>
+            <ul className="divide-y divide-border">
+              {CREDITS.map((c) => (
+                <li key={c.name}>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenUrl(c.url)}
+                    className="group flex w-full items-center justify-between gap-3 px-4 py-3 text-start transition-colors hover:bg-accent/60 active:bg-accent sm:px-5"
+                  >
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium">
+                        {c.name}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        {t(`about.credits.${c.roleKey}`)}
+                      </span>
+                    </span>
+                    <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
 
-        {/* Links */}
-        <div className="flex justify-center gap-3">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => handleOpenUrl("https://github.com/diorhc/YTDL")}
-          >
-            <Github className="w-4 h-4 mr-1.5" />
-            GitHub
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => handleOpenUrl("https://github.com/sponsors/diorhc")}
-          >
-            <Heart className="w-4 h-4 mr-1.5" />
-            {t("about.sponsor")}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              className="rounded-full"
+              onClick={() => handleOpenUrl("https://github.com/diorhc/YTDL")}
+            >
+              <Github />
+              GitHub
+            </Button>
+            <Button
+              variant="outline"
+              className="rounded-full"
+              onClick={() =>
+                handleOpenUrl("https://github.com/sponsors/diorhc")
+              }
+            >
+              <Heart />
+              {t("about.sponsor")}
+            </Button>
+          </div>
+
+          <p className="text-xs text-muted-foreground">
+            {platform === "android" ? t("about.licenseAndroid") : t("about.license")}
+          </p>
         </div>
-
-        {/* Footer */}
-        <p className="text-center text-xs text-muted-foreground">
-          {t("about.license")}
-        </p>
       </div>
     </div>
   );

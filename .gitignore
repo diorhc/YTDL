@@ -56,11 +56,6 @@ npm-debug.log*
 coverage/
 .nyc_output/
 
-# IDEs
-.vscode/
-.idea/
-*.iml
-
 # OS files
 .DS_Store
 Thumbs.db
@@ -69,3 +64,7 @@ ehthumbs.db
 # Misc
 storybook-static/
 cargo_errors.txt
+# Android signing keys (never commit)
+*.jks
+*.keystore
+key.properties

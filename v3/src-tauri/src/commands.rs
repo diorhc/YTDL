@@ -115,60 +115,80 @@ fn check_host_textual(host: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sanitize yt-dlp flags using an ALLOWLIST approach.
-/// Only known-safe flags are permitted. This prevents command injection and
-/// data exfiltration via flags like --exec, --proxy, --cookies-from-browser,
-/// --print-to-file, --load-info-json, etc.
-pub(crate) fn sanitize_ytdlp_flags(flags: &[String]) -> Vec<String> {
-    // Allowlist of safe yt-dlp flags (prefix-matched)
-    let allowed_prefixes: &[&str] = &[
-        // Format selection
-        "-f", "--format", "--format-sort", "--merge-output-format",
-        "--audio-format", "--audio-quality", "--video-multistreams",
-        "--audio-multistreams", "--prefer-free-formats",
-        // Output template
-        "-o", "--output", "--restrict-filenames", "--no-overwrites",
-        "--continue", "--no-continue",
-        // Metadata/embedding
-        "--embed-thumbnail", "--embed-metadata", "--embed-subs",
-        "--embed-chapters", "--embed-info-json",
-        "--write-thumbnail", "--write-subs", "--write-auto-subs",
-        "--sub-lang", "--sub-format",
-        // Download behavior
-        "--retries", "--fragment-retries", "--buffer-size",
-        "--http-chunk-size", "--concurrent-fragments",
-        "--limit-rate", "--throttled-rate",
-        "--sleep-interval", "--max-sleep-interval",
-        // Extraction
-        "--extract-audio", "-x", "--keep-video",
-        "--recode-video", "--remux-video",
-        // Playlist
-        "--playlist-start", "--playlist-end", "--playlist-items",
-        "--no-playlist", "--yes-playlist",
-        // Network (safe subset)
-        "--socket-timeout", "--source-address",
-        // Misc safe
-        "--no-warnings", "--newline", "--progress",
-        "--no-mtime", "--geo-bypass",
-        "--sponsorblock-mark", "--sponsorblock-remove",
-        "--no-sponsorblock",
-        "--age-limit",
-        "--match-filter", "--no-match-filter",
-    ];
+/// Allowed yt-dlp flags that take a separate value (`-f best`, `--retries 5`).
+const ALLOWED_VALUE_FLAGS: &[&str] = &[
+    "-f", "--format", "-S", "--format-sort", "--merge-output-format",
+    "--audio-format", "--audio-quality",
+    "-o", "--output",
+    "--sub-lang", "--sub-langs", "--sub-format",
+    "-R", "--retries", "--fragment-retries", "--buffer-size",
+    "--http-chunk-size", "-N", "--concurrent-fragments",
+    "-r", "--limit-rate", "--throttled-rate",
+    "--sleep-interval", "--min-sleep-interval", "--max-sleep-interval",
+    "--recode-video", "--remux-video",
+    "--playlist-start", "--playlist-end", "-I", "--playlist-items",
+    "--socket-timeout", "--source-address",
+    "--sponsorblock-mark", "--sponsorblock-remove",
+    "--age-limit", "--match-filter", "--match-filters",
+];
 
-    flags
-        .iter()
-        .filter(|f| {
-            let lower = f.to_lowercase();
-            // Allow flags that match our allowlist
-            allowed_prefixes.iter().any(|allowed| {
-                lower == *allowed || lower.starts_with(&format!("{}=", allowed))
-            })
-            // Also allow values (non-flag arguments that don't start with -)
-            || !lower.starts_with('-')
-        })
-        .cloned()
-        .collect()
+/// Allowed yt-dlp flags without a value.
+const ALLOWED_SWITCH_FLAGS: &[&str] = &[
+    "--video-multistreams", "--audio-multistreams", "--prefer-free-formats",
+    "--restrict-filenames", "--no-overwrites", "--continue", "--no-continue",
+    "--embed-thumbnail", "--embed-metadata", "--embed-subs",
+    "--embed-chapters", "--embed-info-json",
+    "--write-thumbnail", "--write-subs", "--write-auto-subs",
+    "-x", "--extract-audio", "-k", "--keep-video",
+    "--no-playlist", "--yes-playlist",
+    "--no-warnings", "--newline", "--progress",
+    "--no-mtime", "--geo-bypass", "--no-sponsorblock", "--no-match-filter",
+];
+
+/// Sanitize user-supplied yt-dlp flags with an ALLOWLIST, parsing flag→value
+/// pairs. Blocks command execution / exfiltration flags such as `--exec`,
+/// `--proxy`, `--print-to-file`, `--load-info-json`, `--batch-file`, and —
+/// unlike a per-token filter — also drops the VALUE of a blocked flag, so
+/// `--exec "rm -rf"` cannot leave `rm -rf` behind as a stray argument
+/// (yt-dlp would treat it as a URL to download).
+pub(crate) fn sanitize_ytdlp_flags(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        let token = &flags[i];
+        let lower = token.to_lowercase();
+
+        if !token.starts_with('-') {
+            // A bare value that isn't attached to an allowed flag: drop it.
+            i += 1;
+            continue;
+        }
+
+        // `--flag=value` form
+        if let Some((name, _)) = lower.split_once('=') {
+            if ALLOWED_VALUE_FLAGS.contains(&name) {
+                out.push(token.clone());
+            }
+            i += 1;
+            continue;
+        }
+
+        if ALLOWED_VALUE_FLAGS.contains(&lower.as_str()) {
+            if let Some(value) = flags.get(i + 1) {
+                out.push(token.clone());
+                out.push(value.clone());
+            }
+            i += 2;
+        } else if ALLOWED_SWITCH_FLAGS.contains(&lower.as_str()) {
+            out.push(token.clone());
+            i += 1;
+        } else {
+            // Blocked or unknown flag: also swallow what looks like its value.
+            let next_is_value = flags.get(i + 1).is_some_and(|n| !n.starts_with('-'));
+            i += if next_is_value { 2 } else { 1 };
+        }
+    }
+    out
 }
 
 /// Shell-escape a URL for safe inclusion in a shell command string.
@@ -178,7 +198,7 @@ fn shell_escape_url(url: &str) -> String {
     format!("'{}'", url.replace('\'', "'\\''"))
 }
 
-fn default_download_dir(app: &AppHandle) -> String {
+pub fn default_download_dir(app: &AppHandle) -> String {
     #[cfg(target_os = "android")]
     {
         let _ = app;
@@ -267,6 +287,13 @@ pub async fn get_video_info(_app: AppHandle, url: String) -> Result<serde_json::
     // For quality selection, we use Termux background check to get JSON output.
     #[cfg(target_os = "android")]
     {
+        // Embedded yt-dlp (no Termux) when available.
+        if crate::android_ytdl::is_ready(&_app).await {
+            let info = download::video_info_for(&_app, &url)
+                .await
+                .map_err(|e| e.to_string())?;
+            return serde_json::to_value(&info).map_err(|e| e.to_string());
+        }
         let (installed, has_perm) = crate::android_bridge::termux_info();
         if !installed || !has_perm {
             return Err(
@@ -334,7 +361,7 @@ pub async fn get_video_info(_app: AppHandle, url: String) -> Result<serde_json::
     #[cfg(not(target_os = "android"))]
     {
         let ytdlp = download::get_ytdlp_path(&_app);
-        let info = download::fetch_video_info(&ytdlp, &url)
+        let info = download::fetch_video_info(&ytdlp, &url, &crate::cookies::cookie_args_for(&_app))
             .await
             .map_err(|e| e.to_string())?;
         serde_json::to_value(&info).map_err(|e| e.to_string())
@@ -346,12 +373,23 @@ pub async fn get_video_info(_app: AppHandle, url: String) -> Result<serde_json::
 #[tauri::command]
 #[allow(unreachable_code)]
 #[allow(unused_variables)]
+#[allow(clippy::too_many_arguments)] // Tauri command: each arg is an IPC field
 pub async fn start_download(
     app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
     dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
     url: String,
     format_id: Option<String>,
+    format_label: Option<String>,
+    // Already known from the quality dialog: skips a second yt-dlp metadata run.
+    title: Option<String>,
+    thumbnail: Option<String>,
+    // Optional "start-end" range to download only part of the video.
+    section: Option<String>,
+    // Live stream / premiere: "from_start", "now" or "wait" (premiere).
+    live: Option<String>,
+    live_chat: Option<bool>,
+    split_minutes: Option<u32>,
 ) -> Result<String, String> {
     // Validate URL for security
     validate_url(&url)?;
@@ -362,7 +400,8 @@ pub async fn start_download(
     // Direct cross-app binary access is also blocked by SELinux.
     // The only working approach is Termux RUN_COMMAND Intent.
     #[cfg(target_os = "android")]
-    {
+    if !crate::android_ytdl::is_ready(&app).await {
+        // Fallback: delegate to Termux (embedded yt-dlp failed to initialize).
         let (installed, has_perm) = crate::android_bridge::termux_info();
         if !installed {
             return Err(
@@ -465,181 +504,276 @@ pub async fn start_download(
     }
 
     // ── Desktop / non-Android path ───────────────────────────────────────────
-    // On Android the cfg block above returns from all match arms.
-    // `id` must be defined unconditionally so the rest of this function
-    // type-checks on all targets; unreachable_code is suppressed above.
+    // The row is created immediately (title = URL) so the UI reacts instantly;
+    // metadata is fetched in the background and pushed via `download-updated`.
     let id = uuid::Uuid::new_v4().to_string();
+    let format_key = format_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
 
-    let ytdlp = download::get_ytdlp_path(&app);
-    let ffmpeg = download::get_ffmpeg_path(&app);
+    let section = match section.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(download::parse_section(s)?),
+        None => None,
+    };
+    let known_title = title.filter(|t| !t.trim().is_empty());
+    let known_thumbnail = thumbnail.filter(|t| !t.trim().is_empty());
 
-    let info = download::fetch_video_info(&ytdlp, &url)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Check for duplicates using O(1) SQL query instead of loading all rows
-    {
+    let auto_start = {
         let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let format_to_check = format_id.as_deref().unwrap_or("");
-        if let Some(status) = db_lock.download_exists_by_url(&url, format_to_check)
-            .map_err(|e| e.to_string())? {
-            return Err(format!("This video with the same quality is already {}", status));
+        if section.is_none() {
+            if let Some(status) = db_lock
+                .download_exists_by_url(&url, &format_key)
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("This video with the same quality is already {}", status));
+            }
         }
-    }
-
-    let download_dir = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
         db_lock
-            .get_setting("download_path")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| default_download_dir(&app))
-    };
-
-    std::fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
-
-    // Get embed settings
-    let (embed_thumb, embed_meta, browser_cookies) = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let thumb = db_lock
-            .get_setting("embed_thumbnail")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "true".to_string());
-        let meta = db_lock
-            .get_setting("embed_metadata")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "true".to_string());
-        let cookies = db_lock
-            .get_setting("browser_cookies")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "none".to_string());
-        (thumb, meta, cookies)
-    };
-
-    {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock
-            .insert_download(&id, &url, &info.title, &info.thumbnail)
+            .insert_download(
+                &id,
+                &url,
+                known_title.as_deref().unwrap_or(&url),
+                known_thumbnail.as_deref().unwrap_or(""),
+            )
             .map_err(|e| e.to_string())?;
+        let label = format_label
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| quality_label(&format_key));
         db_lock
-            .update_download_status(&id, "downloading")
+            .update_download_format(&id, &format_key, &label)
             .map_err(|e| e.to_string())?;
-    }
-
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<DownloadProgress>(32);
-
-    {
-        let mut dm = dl.lock().await;
-        dm.active.insert(
-            id.clone(),
-            download::ActiveDownload {
-                id: id.clone(),
-                url: url.clone(),
-                status: "downloading".to_string(),
-                cancel_token: cancel_tx,
-            },
-        );
-    }
-
-    let app_clone = app.clone();
-    let id_clone = id.clone();
-    let db_ref = db.inner().clone();
-
-    let app_for_progress = app.clone();
-    let id_for_progress = id.clone();
-    tokio::spawn(async move {
-        while let Some(progress) = progress_rx.recv().await {
-            let _ = app_for_progress.emit("download-progress", &progress);
-            // Also update DB periodically
-            if let Ok(db_lock) = db_ref.lock() {
-                let _ = db_lock.update_download_progress(
-                    &id_for_progress,
-                    progress.progress,
-                    &progress.speed,
-                    &progress.eta,
-                );
-            }
+        let live = live.as_deref().unwrap_or("");
+        let opts = download::DownloadOptions {
+            section: section.clone(),
+            // A premiere is recorded from its start once it begins.
+            live_from_start: matches!(live, "from_start" | "wait"),
+            wait_for_video: live == "wait",
+            live_chat: !live.is_empty() && live_chat.unwrap_or(false),
+            split_minutes: split_minutes.filter(|m| !live.is_empty() && (10..=24 * 60).contains(m)),
+            ..Default::default()
+        };
+        if opts != download::DownloadOptions::default() {
+            db_lock
+                .update_download_options(&id, &opts.to_json())
+                .map_err(|e| e.to_string())?;
         }
-    });
-
-    let dl_arc = dl.inner().clone();
-    let mut extra_args: Vec<String> = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let flags = db_lock
-            .get_setting("ytdlp_flags")
-            .unwrap_or(None)
-            .unwrap_or_default();
-        if flags.is_empty() {
-            vec![]
-        } else {
-            let raw: Vec<String> = flags.split_whitespace().map(String::from).collect();
-            sanitize_ytdlp_flags(&raw)
-        }
+        db_lock
+            .get_setting("auto_start_download")
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true)
     };
 
-    // Add embed options
-    if embed_thumb == "true" {
-        extra_args.push("--embed-thumbnail".to_string());
-    }
-    if embed_meta == "true" {
-        extra_args.push("--embed-metadata".to_string());
-    }
-    if browser_cookies != "none" && !browser_cookies.is_empty() {
-        extra_args.push("--cookies-from-browser".to_string());
-        extra_args.push(browser_cookies);
-    }
-
-    let db_for_result = db.inner().clone();
-
-    tokio::spawn(async move {
-        let result = download::run_download(
-            &ytdlp,
-            &ffmpeg,
-            &url,
-            &download_dir,
-            format_id.as_deref(),
-            &extra_args,
-            progress_tx,
-            cancel_rx,
-            id_clone.clone(),
-        )
-        .await;
-
-        {
-            let mut dm = dl_arc.lock().await;
-            dm.active.remove(&id_clone);
-        }
-
-        match result {
-            Ok(file_path) => {
-                // Update DB
-                if let Ok(db_lock) = db_for_result.lock() {
-                    let file_size = std::fs::metadata(&file_path)
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(0);
-                    let _ = db_lock.update_download_complete(&id_clone, &file_path, file_size);
+    // Background metadata fetch (title + thumbnail) — only when not provided.
+    if known_title.is_none() {
+        let app_meta = app.clone();
+        let db_meta = db.inner().clone();
+        let id_meta = id.clone();
+        let url_meta = url.clone();
+        tokio::spawn(async move {
+            match download::video_info_for(&app_meta, &url_meta).await {
+                Ok(info) => {
+                    if let Ok(db_lock) = db_meta.lock() {
+                        let _ = db_lock.update_download_metadata(&id_meta, &info.title, &info.thumbnail);
+                    }
+                    let _ = app_meta.emit(
+                        "download-updated",
+                        serde_json::json!({
+                            "id": id_meta,
+                            "title": info.title,
+                            "thumbnail": info.thumbnail,
+                        }),
+                    );
                 }
-                let _ = app_clone.emit(
-                    "download-complete",
-                    serde_json::json!({ "id": id_clone, "outputPath": file_path }),
-                );
+                Err(e) => log::warn!("[start_download] metadata fetch failed for {}: {}", url_meta, e),
             }
-            Err(e) => {
-                if let Ok(db_lock) = db_for_result.lock() {
-                    let _ = db_lock.update_download_error(&id_clone, &e.to_string());
-                }
-                let _ = app_clone.emit(
-                    "download-error",
-                    serde_json::json!({ "id": id_clone, "error": e.to_string() }),
-                );
-            }
-        }
-    });
+        });
+    }
+
+    if auto_start {
+        let fmt = if format_key.is_empty() { None } else { Some(format_key) };
+        enqueue_download(app, db.inner().clone(), dl.inner().clone(), id.clone(), url, fmt).await?;
+    } else {
+        set_status_and_emit(&app, db.inner(), &id, "paused");
+    }
 
     Ok(id)
 }
 
-pub async fn start_download_existing(
+/// Queue a feed item for download (used by RSS auto-download).
+/// Returns `Ok(false)` when it was skipped as a duplicate.
+/// Turns "record live streams" on or off for an RSS channel.
+#[tauri::command]
+pub fn set_feed_watch_live(
+    db: State<'_, Arc<Mutex<Database>>>,
+    id: String,
+    on: bool,
+) -> Result<(), String> {
+    db.lock()
+        .map_err(|e| e.to_string())?
+        .set_feed_watch_live(&id, on)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn queue_feed_item(app: &AppHandle, item: &rss::RssItem) -> Result<bool, String> {
+    validate_url(&item.url)?;
+    let db = app.state::<Arc<Mutex<Database>>>().inner().clone();
+    let dl = app
+        .state::<Arc<tokio::sync::Mutex<DownloadManager>>>()
+        .inner()
+        .clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        if db_lock
+            .download_exists_by_url(&item.url, "")
+            .map_err(|e| e.to_string())?
+            .is_some()
+            || (db_lock.skip_downloaded() && db_lock.archive_contains(&item.url))
+        {
+            let _ = db_lock.update_feed_item_downloaded(&item.id, true);
+            return Ok(false);
+        }
+        db_lock
+            .insert_download_with_source(&id, &item.url, &item.title, &item.thumbnail, "rss")
+            .map_err(|e| e.to_string())?;
+        let _ = db_lock.update_feed_item_downloaded(&item.id, true);
+    }
+    enqueue_download(app.clone(), db, dl, id, item.url.clone(), None).await?;
+    Ok(true)
+}
+
+/// Human-friendly label for a stored format id.
+fn quality_label(format_key: &str) -> String {
+    match format_key.to_lowercase().as_str() {
+        "" => String::new(),
+        "best" => "Best".to_string(),
+        "4k" | "2160p" | "2160" => "4K".to_string(),
+        "audio" | "bestaudio" => "Audio".to_string(),
+        k if k.ends_with('p') && k[..k.len() - 1].parse::<u32>().is_ok() => k.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Update a download's status in the DB and broadcast it to every open view.
+fn set_status_and_emit(app: &AppHandle, db: &Arc<Mutex<Database>>, id: &str, status: &str) {
+    if let Ok(db_lock) = db.lock() {
+        let _ = db_lock.update_download_status(id, status);
+    }
+    let _ = app.emit("download-status", serde_json::json!({ "id": id, "status": status }));
+}
+
+/// Settings that shape every yt-dlp run, read when the job actually starts.
+struct DownloadSettings {
+    download_dir: String,
+    extra_args: Vec<String>,
+    default_quality: String,
+    notifications: bool,
+    /// "flat" | "channel"
+    file_layout: String,
+    /// Subtitle args (only applied to video downloads)
+    subtitle_args: Vec<String>,
+}
+
+fn read_max_concurrent(db: &Arc<Mutex<Database>>) -> usize {
+    db.lock()
+        .ok()
+        .and_then(|d| d.get_setting("max_concurrent_downloads").ok().flatten())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+
+fn read_download_settings(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<DownloadSettings, String> {
+    let db_lock = db.lock().map_err(|e| e.to_string())?;
+    let get = |key: &str| db_lock.get_setting(key).ok().flatten().unwrap_or_default();
+
+    let download_dir = {
+        let v = get("download_path");
+        if v.trim().is_empty() { default_download_dir(app) } else { v }
+    };
+
+    let flags = get("ytdlp_flags");
+    let mut extra_args: Vec<String> = if flags.trim().is_empty() {
+        vec![]
+    } else {
+        let raw: Vec<String> = flags.split_whitespace().map(String::from).collect();
+        sanitize_ytdlp_flags(&raw)
+    };
+
+    if get("embed_thumbnail") != "false" {
+        extra_args.push("--embed-thumbnail".to_string());
+    }
+    if get("embed_metadata") != "false" {
+        extra_args.push("--embed-metadata".to_string());
+    }
+    extra_args.extend(crate::cookies::cookie_args_from_db(&db_lock));
+    // speed_limit is stored in MB/s, 0 = unlimited
+    if let Ok(limit) = get("speed_limit").trim().parse::<u32>() {
+        if limit > 0 {
+            extra_args.push("--limit-rate".to_string());
+            extra_args.push(format!("{}M", limit));
+        }
+    }
+
+    let default_quality = {
+        let q = get("default_quality");
+        if q.trim().is_empty() { "best".to_string() } else { q }
+    };
+
+    // SponsorBlock: "mark" adds chapters, "remove" cuts sponsor segments.
+    match get("sponsorblock").as_str() {
+        "mark" => {
+            extra_args.push("--sponsorblock-mark".to_string());
+            extra_args.push("all".to_string());
+        }
+        "remove" => {
+            extra_args.push("--sponsorblock-remove".to_string());
+            extra_args.push("sponsor,selfpromo,interaction".to_string());
+        }
+        _ => {}
+    }
+
+    let subtitle_args = if get("subtitles") == "embed" {
+        let langs = {
+            let l = get("subtitle_langs");
+            // allow only language-code characters
+            let l: String = l.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | '.' | '*')).collect();
+            if l.is_empty() { "en.*,ru.*".to_string() } else { l }
+        };
+        vec![
+            "--write-subs".to_string(),
+            "--write-auto-subs".to_string(),
+            "--sub-langs".to_string(),
+            langs,
+            "--embed-subs".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    let file_layout = match get("file_layout").as_str() {
+        "channel" => "channel".to_string(),
+        _ => "flat".to_string(),
+    };
+
+    Ok(DownloadSettings {
+        download_dir,
+        extra_args,
+        default_quality,
+        notifications: get("notifications") != "false",
+        file_layout,
+        subtitle_args,
+    })
+}
+
+/// Register a download and run it in the background once a slot is free
+/// (respects the `max_concurrent_downloads` setting).
+pub async fn enqueue_download(
     app: AppHandle,
     db: Arc<Mutex<Database>>,
     dl: Arc<tokio::sync::Mutex<DownloadManager>>,
@@ -649,171 +783,469 @@ pub async fn start_download_existing(
 ) -> Result<(), String> {
     validate_url(&url)?;
 
-    let ytdlp = download::get_ytdlp_path(&app);
-    let ffmpeg = download::get_ffmpeg_path(&app);
-
-    let download_dir = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock
-            .get_setting("download_path")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| default_download_dir(&app))
-    };
-
-    std::fs::create_dir_all(&download_dir).map_err(|e| e.to_string())?;
-
-    let (embed_thumb, embed_meta, browser_cookies) = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let thumb = db_lock
-            .get_setting("embed_thumbnail")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "true".to_string());
-        let meta = db_lock
-            .get_setting("embed_metadata")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "true".to_string());
-        let cookies = db_lock
-            .get_setting("browser_cookies")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "none".to_string());
-        (thumb, meta, cookies)
-    };
-
-    {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock
-            .update_download_status(&id, "downloading")
-            .map_err(|e| e.to_string())?;
-    }
-
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<DownloadProgress>(32);
-
     {
         let mut dm = dl.lock().await;
+        if dm.active.contains_key(&id) {
+            // Already queued or running — nothing to do.
+            return Ok(());
+        }
         dm.active.insert(
             id.clone(),
             download::ActiveDownload {
                 id: id.clone(),
                 url: url.clone(),
-                status: "downloading".to_string(),
+                status: "queued".to_string(),
                 cancel_token: cancel_tx,
+                progress: 0.0,
             },
         );
     }
+    set_status_and_emit(&app, &db, &id, "queued");
 
-    let app_clone = app.clone();
-    let id_clone = id.clone();
-    let db_ref = db.clone();
-    tokio::spawn(async move {
-        while let Some(progress) = progress_rx.recv().await {
-            let _ = app_clone.emit("download-progress", &progress);
-            if let Ok(db_lock) = db_ref.lock() {
-                let _ = db_lock.update_download_progress(
-                    &id_clone,
-                    progress.progress,
-                    &progress.speed,
-                    &progress.eta,
-                );
+    tokio::spawn(run_download_job(app, db, dl, id, url, format_id, cancel_rx));
+    Ok(())
+}
+
+/// Kept for callers that still use the old name (playlist downloads, resume).
+pub async fn start_download_existing(
+    app: AppHandle,
+    db: Arc<Mutex<Database>>,
+    dl: Arc<tokio::sync::Mutex<DownloadManager>>,
+    id: String,
+    url: String,
+    format_id: Option<String>,
+) -> Result<(), String> {
+    enqueue_download(app, db, dl, id, url, format_id).await
+}
+
+async fn run_download_job(
+    app: AppHandle,
+    db: Arc<Mutex<Database>>,
+    dl: Arc<tokio::sync::Mutex<DownloadManager>>,
+    id: String,
+    url: String,
+    format_id: Option<String>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    // 1) Wait for a free slot (or for the user to pause/cancel while queued).
+    loop {
+        if *cancel_rx.borrow() {
+            dl.lock().await.active.remove(&id);
+            emit_current_status(&app, &db, &id);
+            return;
+        }
+        let max = read_max_concurrent(&db);
+        let wait = {
+            let mut dm = dl.lock().await;
+            dm.try_acquire_slot(max).err()
+        };
+        match wait {
+            None => break,
+            Some(notify) => {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    // Safety net against a missed wake-up and for setting changes.
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = download::wait_until_cancelled(cancel_rx.clone()) => {}
+                }
             }
         }
-    });
+    }
 
-    let dl_arc = dl.clone();
-    let mut extra_args: Vec<String> = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let flags = db_lock
-            .get_setting("ytdlp_flags")
-            .unwrap_or(None)
-            .unwrap_or_default();
-        if flags.is_empty() {
-            vec![]
-        } else {
-            let raw: Vec<String> = flags.split_whitespace().map(String::from).collect();
-            sanitize_ytdlp_flags(&raw)
+    // Paused/cancelled in the instant between acquiring the slot and starting.
+    if *cancel_rx.borrow() {
+        let mut dm = dl.lock().await;
+        dm.active.remove(&id);
+        dm.release_slot();
+        drop(dm);
+        emit_current_status(&app, &db, &id);
+        return;
+    }
+
+    let finish = |dl: Arc<tokio::sync::Mutex<DownloadManager>>, id: String| async move {
+        let mut dm = dl.lock().await;
+        dm.active.remove(&id);
+        dm.release_slot();
+    };
+
+    let settings = match read_download_settings(&app, &db) {
+        Ok(s) => s,
+        Err(e) => {
+            finish(dl, id.clone()).await;
+            report_download_error(&app, &db, &id, &e);
+            return;
         }
     };
 
-    if embed_thumb == "true" {
-        extra_args.push("--embed-thumbnail".to_string());
-    }
-    if embed_meta == "true" {
-        extra_args.push("--embed-metadata".to_string());
-    }
-    if browser_cookies != "none" && !browser_cookies.is_empty() {
-        extra_args.push("--cookies-from-browser".to_string());
-        extra_args.push(browser_cookies);
+    if let Err(e) = std::fs::create_dir_all(&settings.download_dir) {
+        finish(dl, id.clone()).await;
+        report_download_error(
+            &app,
+            &db,
+            &id,
+            &format!("Cannot create download folder '{}': {}", settings.download_dir, e),
+        );
+        return;
     }
 
-    let db_for_result = db.clone();
-    let app_for_result = app.clone();
-    let id_for_result = id.clone();
-    tokio::spawn(async move {
-        let result = download::run_download(
-            &ytdlp,
-            &ffmpeg,
-            &url,
-            &download_dir,
-            format_id.as_deref(),
-            &extra_args,
+    dl.lock().await.set_status(&id, "downloading");
+    set_status_and_emit(&app, &db, &id, "downloading");
+
+    // Forward progress to the UI (throttled) and persist it (even more throttled).
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<DownloadProgress>(64);
+    {
+        let app_p = app.clone();
+        let db_p = db.clone();
+        tokio::spawn(async move {
+            let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let mut last_db = last_emit;
+            let mut last_status = String::from("downloading");
+            while let Some(progress) = progress_rx.recv().await {
+                let status_changed = progress.status != last_status;
+                let now = std::time::Instant::now();
+                if status_changed || now.duration_since(last_emit).as_millis() >= 200 {
+                    let _ = app_p.emit("download-progress", &progress);
+                    last_emit = now;
+                    {
+                        let dl_state = app_p.state::<Arc<tokio::sync::Mutex<DownloadManager>>>();
+                        let mut dm = dl_state.lock().await;
+                        dm.set_progress(&progress.id, progress.progress);
+                        if status_changed {
+                            dm.set_status(&progress.id, &progress.status);
+                        }
+                    }
+                    crate::desktop_shell::refresh_progress(&app_p).await;
+                }
+                if status_changed || now.duration_since(last_db).as_millis() >= 1000 {
+                    if let Ok(db_lock) = db_p.lock() {
+                        let _ = db_lock.update_download_progress(
+                            &progress.id,
+                            progress.progress,
+                            &progress.speed,
+                            &progress.eta,
+                        );
+                        if status_changed {
+                            let _ = db_lock.update_download_status(&progress.id, &progress.status);
+                        }
+                    }
+                    last_db = now;
+                }
+                last_status = progress.status;
+            }
+        });
+    }
+
+    let ytdlp = download::get_ytdlp_path(&app);
+    let ffmpeg = download::get_ffmpeg_path(&app);
+    let (format_args, audio_only) =
+        download::resolve_format_args(format_id.as_deref(), &settings.default_quality);
+    let mut extra_args = settings.extra_args.clone();
+    if !download::can_embed_thumbnail(format_id.as_deref(), &settings.default_quality) {
+        extra_args.retain(|a| a != "--embed-thumbnail");
+    }
+    if !audio_only {
+        extra_args.extend(settings.subtitle_args.iter().cloned());
+    }
+
+    // Per-download options saved with the row (trim range, playlist folder).
+    let opts = db
+        .lock()
+        .ok()
+        .and_then(|d| d.get_download_core(&id).ok().flatten())
+        .map(|core| download::DownloadOptions::from_json(&core.options))
+        .unwrap_or_default();
+    extra_args.extend(opts.live_args());
+    if opts.wait_for_video {
+        let _ = progress_tx
+            .send(DownloadProgress {
+                id: id.clone(),
+                progress: 0.0,
+                speed: String::new(),
+                eta: String::new(),
+                status: "waiting".to_string(),
+            })
+            .await;
+    }
+    if let Some(section) = opts.section.as_deref() {
+        extra_args.push("--download-sections".to_string());
+        extra_args.push(format!("*{}", section));
+        // Cut exactly at the requested times instead of the nearest keyframe.
+        extra_args.push("--force-keyframes-at-cuts".to_string());
+    }
+
+    let file_suffix =
+        download::quality_file_suffix(format_id.as_deref(), &settings.default_quality);
+    let output_template = download::build_output_template(
+        &settings.download_dir,
+        &settings.file_layout,
+        &opts,
+        &file_suffix,
+    );
+    let job = DownloadJob {
+        app: &app,
+        id: &id,
+        url: &url,
+        ytdlp: &ytdlp,
+        ffmpeg: &ffmpeg,
+        output_template: &output_template,
+        format_args: &format_args,
+        extra_args: &extra_args,
+        #[cfg(target_os = "android")]
+        file_layout: &settings.file_layout,
+        #[cfg(target_os = "android")]
+        download_dir: &settings.download_dir,
+        #[cfg(target_os = "android")]
+        opts: &opts,
+        #[cfg(target_os = "android")]
+        file_suffix: &file_suffix,
+    };
+
+    // The chat is recorded by its own yt-dlp while the video records.
+    #[cfg(not(target_os = "android"))]
+    let chat = opts
+        .live_chat
+        .then(|| crate::live_watch::spawn_live_chat(&app, &ytdlp, &output_template, &url))
+        .flatten();
+
+    // A dropped connection (Wi-Fi gone, laptop asleep) fails yt-dlp with a
+    // network error. Wait until the network is back and continue: --continue
+    // keeps the partial file, so nothing is downloaded twice.
+    let result = download::run_with_network_retries(
+        || job.run_once(progress_tx.clone(), cancel_rx.clone()),
+        |n| download::wait_for_network(n, cancel_rx.clone()),
+        |event| {
+            let (dl, id, tx) = (dl.clone(), id.clone(), progress_tx.clone());
+            async move {
+                let status = match event {
+                    download::RetryEvent::Waiting(n) => {
+                        log::info!("[download] {}: network error, waiting to retry ({})", id, n);
+                        "retrying"
+                    }
+                    download::RetryEvent::Resumed => "downloading",
+                };
+                let progress = dl.lock().await.active.get(&id).map(|a| a.progress).unwrap_or(0.0);
+                let _ = tx
+                    .send(DownloadProgress {
+                        id,
+                        progress,
+                        speed: String::new(),
+                        eta: String::new(),
+                        status: status.to_string(),
+                    })
+                    .await;
+            }
+        },
+    )
+    .await;
+    #[cfg(not(target_os = "android"))]
+    crate::live_watch::finish_live_chat(chat).await;
+
+    // A long recording can be cut into parts once it is complete.
+    let result = match (result, opts.split_minutes) {
+        (Ok(path), Some(minutes)) if std::path::Path::new(&path).is_file() => {
+            let _ = progress_tx
+                .send(DownloadProgress {
+                    id: id.clone(),
+                    progress: 100.0,
+                    speed: String::new(),
+                    eta: String::new(),
+                    status: "merging".to_string(),
+                })
+                .await;
+            match crate::live_watch::split_recording(&app, std::path::Path::new(&path), minutes).await {
+                Ok(first) => Ok(first.to_string_lossy().to_string()),
+                Err(e) => {
+                    log::warn!("[live] {}: could not split the recording: {}", id, e);
+                    Ok(path)
+                }
+            }
+        }
+        (other, _) => other,
+    };
+    drop(progress_tx);
+
+    finish(dl, id.clone()).await;
+    crate::desktop_shell::refresh_progress(&app).await;
+
+    match result {
+        Ok(file_path) => {
+            // run_download falls back to the id when yt-dlp printed no path.
+            let file_path = if file_path == id { String::new() } else { file_path };
+            let file_size = if file_path.is_empty() {
+                0
+            } else {
+                std::fs::metadata(&file_path).map(|m| m.len() as i64).unwrap_or(0)
+            };
+            let title = if let Ok(db_lock) = db.lock() {
+                let _ = db_lock.update_download_complete(&id, &file_path, file_size);
+                db_lock.get_download_core(&id).ok().flatten().map(|r| r.title)
+            } else {
+                None
+            };
+            let _ = app.emit(
+                "download-complete",
+                serde_json::json!({ "id": id, "outputPath": file_path, "fileSize": file_size }),
+            );
+            if settings.notifications {
+                notify_desktop(&app, &crate::shell_strings::get("shell.downloadComplete"), title.as_deref().unwrap_or(""));
+            }
+        }
+        Err(crate::error::AppError::Cancelled) => {
+            // Paused / cancelled / deleted on purpose: the command that stopped it
+            // already wrote the status — just broadcast it, never report an error.
+            emit_current_status(&app, &db, &id);
+        }
+        Err(e) => {
+            report_download_error(&app, &db, &id, &e.to_string());
+            if settings.notifications {
+                notify_desktop(&app, &crate::shell_strings::get("shell.downloadFailed"), &e.to_string());
+            }
+        }
+    }
+}
+
+/// Everything one yt-dlp run needs; `run_once` may be called again after a
+/// network error.
+struct DownloadJob<'a> {
+    app: &'a AppHandle,
+    id: &'a str,
+    url: &'a str,
+    ytdlp: &'a str,
+    ffmpeg: &'a str,
+    output_template: &'a str,
+    format_args: &'a [String],
+    extra_args: &'a [String],
+    #[cfg(target_os = "android")]
+    file_layout: &'a str,
+    #[cfg(target_os = "android")]
+    download_dir: &'a str,
+    #[cfg(target_os = "android")]
+    opts: &'a download::DownloadOptions,
+    #[cfg(target_os = "android")]
+    file_suffix: &'a str,
+}
+
+impl DownloadJob<'_> {
+    async fn run_once(
+        &self,
+        progress_tx: tokio::sync::mpsc::Sender<DownloadProgress>,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> crate::error::AppResult<String> {
+        #[cfg(target_os = "android")]
+        if crate::android_ytdl::is_ready(self.app).await {
+            // Default folder: download privately, then publish through MediaStore
+            // (no "all files" permission). A custom folder is written directly.
+            let staging = (self.download_dir == download::android_shared_download_dir())
+                .then(|| crate::android_ytdl::staging_dir(self.app))
+                .flatten();
+            let template = match &staging {
+                Some(dir) => download::build_output_template(dir, self.file_layout, self.opts, self.file_suffix),
+                None => self.output_template.to_string(),
+            };
+            let res = crate::android_ytdl::run_download(
+                self.app,
+                self.url,
+                &template,
+                self.format_args,
+                self.extra_args,
+                progress_tx,
+                cancel_rx,
+                self.id.to_string(),
+            )
+            .await;
+            return match (res, staging) {
+                (Ok(path), Some(root)) if path != self.id => {
+                    Ok(crate::android_ytdl::publish(self.app, &path, &root).await)
+                }
+                (other, _) => other,
+            };
+        }
+        let _ = self.app;
+        download::run_download(
+            self.ytdlp,
+            self.ffmpeg,
+            self.url,
+            self.output_template,
+            self.format_args,
+            self.extra_args,
             progress_tx,
             cancel_rx,
-            id_for_result.clone(),
+            self.id.to_string(),
         )
-        .await;
+        .await
+    }
+}
 
-        {
-            let mut dm = dl_arc.lock().await;
-            dm.active.remove(&id_for_result);
-        }
+fn emit_current_status(app: &AppHandle, db: &Arc<Mutex<Database>>, id: &str) {
+    let status = db
+        .lock()
+        .ok()
+        .and_then(|d| d.get_download_status(id))
+        .unwrap_or_else(|| "cancelled".to_string());
+    let _ = app.emit("download-status", serde_json::json!({ "id": id, "status": status }));
+}
 
-        match result {
-            Ok(file_path) => {
-                if let Ok(db_lock) = db_for_result.lock() {
-                    let file_size = std::fs::metadata(&file_path)
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(0);
-                    let _ = db_lock.update_download_complete(&id_for_result, &file_path, file_size);
-                }
-                let _ = app_for_result.emit(
-                    "download-complete",
-                    serde_json::json!({ "id": id_for_result, "outputPath": file_path }),
-                );
+fn report_download_error(app: &AppHandle, db: &Arc<Mutex<Database>>, id: &str, error: &str) {
+    if let Ok(db_lock) = db.lock() {
+        let _ = db_lock.update_download_error(id, error);
+    }
+    let code = download::classify_download_error(error);
+    let _ = app.emit(
+        "download-error",
+        serde_json::json!({ "id": id, "error": error, "code": code }),
+    );
+}
+
+#[allow(unused_variables)]
+fn notify_desktop(app: &AppHandle, title: &str, body: &str) {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
+
+/// Stop a running/queued job. The DB status is written FIRST so the job,
+/// when it observes the cancellation, broadcasts the right final state.
+async fn stop_download(
+    app: &AppHandle,
+    db: &Arc<Mutex<Database>>,
+    dl: &Arc<tokio::sync::Mutex<DownloadManager>>,
+    id: &str,
+    new_status: &str,
+) -> Result<(), String> {
+    {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .update_download_status(id, new_status)
+            .map_err(|e| e.to_string())?;
+    }
+    let was_active = {
+        let dm = dl.lock().await;
+        match dm.active.get(id) {
+            Some(active) => {
+                let _ = active.cancel_token.send(true);
+                true
             }
-            Err(e) => {
-                if let Ok(db_lock) = db_for_result.lock() {
-                    let _ = db_lock.update_download_error(&id_for_result, &e.to_string());
-                }
-                let _ = app_for_result.emit(
-                    "download-error",
-                    serde_json::json!({ "id": id_for_result, "error": e.to_string() }),
-                );
-            }
+            None => false,
         }
-    });
-
+    };
+    if !was_active {
+        let _ = app.emit("download-status", serde_json::json!({ "id": id, "status": new_status }));
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub async fn pause_download(
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
     dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
     id: String,
 ) -> Result<(), String> {
-    // Cancel the running yt-dlp process (yt-dlp supports --continue, so partial files are resumable)
-    {
-        let dm = dl.lock().await;
-        if let Some(active) = dm.active.get(&id) {
-            let _ = active.cancel_token.send(true);
-        }
-    }
-    // Update DB status to paused
-    let db_lock = db.lock().map_err(|e| e.to_string())?;
-    db_lock
-        .update_download_status(&id, "paused")
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    // yt-dlp is started with --continue, so the partial file is resumable.
+    stop_download(&app, db.inner(), dl.inner(), &id, "paused").await
 }
 
 #[tauri::command]
@@ -825,42 +1257,25 @@ pub async fn resume_download(
 ) -> Result<(), String> {
     let (url, format_id) = {
         let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let downloads = db_lock.get_downloads().map_err(|e| e.to_string())?;
-        let dl_entry = downloads
-            .iter()
-            .find(|d| d["id"].as_str() == Some(&id))
+        let core = db_lock
+            .get_download_core(&id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| "Download not found".to_string())?;
-        let url = dl_entry["url"].as_str().map(String::from)
-            .ok_or_else(|| "Download URL not found".to_string())?;
-        let format_id = dl_entry["formatId"].as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        (url, format_id)
+        let fmt = if core.format_id.is_empty() { None } else { Some(core.format_id) };
+        (core.url, fmt)
     };
-    // Use start_download_existing to reuse the same download ID instead of creating a duplicate
-    let db_arc = db.inner().clone();
-    let dl_arc = dl.inner().clone();
-    start_download_existing(app, db_arc, dl_arc, id, url, format_id).await?;
-    Ok(())
+    // Reuse the same download ID instead of creating a duplicate
+    enqueue_download(app, db.inner().clone(), dl.inner().clone(), id, url, format_id).await
 }
 
 #[tauri::command]
 pub async fn cancel_download(
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
     dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
     id: String,
 ) -> Result<(), String> {
-    {
-        let dm = dl.lock().await;
-        if let Some(active) = dm.active.get(&id) {
-            let _ = active.cancel_token.send(true);
-        }
-    }
-    let db_lock = db.lock().map_err(|e| e.to_string())?;
-    db_lock
-        .update_download_status(&id, "cancelled")
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    stop_download(&app, db.inner(), dl.inner(), &id, "cancelled").await
 }
 
 #[tauri::command]
@@ -869,7 +1284,15 @@ pub async fn retry_download(
     db: State<'_, Arc<Mutex<Database>>>,
     dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
     id: String,
+    format_id: Option<String>,
 ) -> Result<(), String> {
+    // Optionally switch quality (e.g. "best" after "Requested format is not available").
+    if let Some(fmt) = format_id.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .update_download_format(&id, fmt, &quality_label(fmt))
+            .map_err(|e| e.to_string())?;
+    }
     resume_download(app, db, dl, id).await
 }
 
@@ -955,506 +1378,83 @@ fn sanitize_filename_for_windows(name: &str) -> String {
         .to_string()
 }
 
-fn find_similar_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let parent = path.parent()?;
-    let target_stem = path.file_stem()?.to_str()?.to_lowercase();
-    let target_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
-
-    log::info!("[find_similar_file] Searching for: stem='{}', ext='{}'", target_stem, target_ext);
-
-    // Try sanitized version of the filename (yt-dlp replaces problematic chars)
-    let sanitized_stem = sanitize_filename_for_windows(&target_stem);
-    log::info!("[find_similar_file] Sanitized stem: '{}'", sanitized_stem);
-
-    let mut best_match: Option<(std::path::PathBuf, usize)> = None;
-
-    for entry in std::fs::read_dir(parent).ok()? {
-        let entry = entry.ok()?;
-        let candidate = entry.path();
-        if !candidate.is_file() {
-            continue;
-        }
-
-        let candidate_name = candidate.file_name()?.to_str()?;
-        let stem = candidate.file_stem()?.to_str()?.to_lowercase();
-        let ext = candidate
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-
-        // Exact match (best case)
-        if stem == target_stem && ext == target_ext {
-            log::info!("[find_similar_file] Exact match found: '{}'", candidate_name);
-            return Some(candidate);
-        }
-
-        // Sanitized match (yt-dlp renamed the file)
-        if stem == sanitized_stem && ext == target_ext {
-            log::info!("[find_similar_file] Sanitized match found: '{}'", candidate_name);
-            return Some(candidate);
-        }
-
-        // Extension must match for partial matches
-        if ext != target_ext {
-            continue;
-        }
-
-        // Calculate similarity score (how many chars match)
-        let similarity = stem
-            .chars()
-            .zip(target_stem.chars())
-            .filter(|(a, b)| a == b)
-            .count();
-
-        // Also try against sanitized version
-        let sanitized_similarity = stem
-            .chars()
-            .zip(sanitized_stem.chars())
-            .filter(|(a, b)| a == b)
-            .count();
-
-        let max_similarity = similarity.max(sanitized_similarity);
-
-        // Keep track of best partial match (at least 70% similar)
-        let required_similarity = (target_stem.len() * 7) / 10;
-        if max_similarity >= required_similarity {
-            if let Some((_, current_best)) = &best_match {
-                if max_similarity > *current_best {
-                    log::info!(
-                        "[find_similar_file] Better partial match: '{}' (similarity: {})",
-                        candidate_name, max_similarity
-                    );
-                    best_match = Some((candidate.clone(), max_similarity));
-                }
-            } else {
-                log::info!(
-                    "[find_similar_file] Partial match: '{}' (similarity: {})",
-                    candidate_name, max_similarity
-                );
-                best_match = Some((candidate.clone(), max_similarity));
-            }
-        }
-    }
-
-    if let Some((path, score)) = best_match {
-        log::info!(
-            "[find_similar_file] Returning best match with score {}: '{}'",
-            score,
-            path.display()
-        );
-        Some(path)
-    } else {
-        log::warn!("[find_similar_file] No similar file found");
-        None
-    }
-}
-
-fn find_file_recursive_by_name(
-    root: &std::path::Path,
-    target_names_lower: &[String],
-    depth: usize,
-) -> Option<std::path::PathBuf> {
-    if depth == 0 || !root.exists() || !root.is_dir() {
+/// Resolve the file recorded for a download WITHOUT fuzzy matching.
+/// Only the exact path, or the same name with yt-dlp's Windows-safe character
+/// substitutions in the same folder, is accepted — deleting user files must
+/// never be based on "similar looking" names.
+fn resolve_recorded_file(recorded: &str) -> Option<std::path::PathBuf> {
+    let normalized = normalize_user_path(recorded);
+    if normalized.trim().is_empty() {
         return None;
     }
-
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let name_lower = name.to_lowercase();
-                if target_names_lower.iter().any(|n| n == &name_lower) {
-                    return Some(path);
-                }
-            }
-        }
-    }
-
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_recursive_by_name(&path, target_names_lower, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-
-    None
-}
-
-fn normalize_stem_for_compare(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut prev_space = false;
-
-    for c in value.to_lowercase().chars() {
-        let mapped = match c {
-            '|' | '｜' | '?' | '？' | ':' | '：' | '*' | '＊' | '<' | '＜' | '>' | '＞' => ' ',
-            '"' | '＂' | '/' | '／' | '\\' | '＼' => ' ',
-            '-' | '_' | '.' => ' ',
-            c if c.is_alphanumeric() => c,
-            c if c.is_whitespace() => ' ',
-            _ => ' ',
-        };
-
-        if mapped == ' ' {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(mapped);
-            prev_space = false;
-        }
-    }
-
-    out.trim().to_string()
-}
-
-fn similarity_score(a: &str, b: &str) -> usize {
-    let mut score = 0usize;
-    for (x, y) in a.chars().zip(b.chars()) {
-        if x == y {
-            score += 1;
-        }
-    }
-    if a.contains(b) || b.contains(a) {
-        score += (a.len().min(b.len())) / 2;
-    }
-    score
-}
-
-fn find_file_recursive_fuzzy(
-    root: &std::path::Path,
-    target_ext: &str,
-    target_stems_normalized: &[String],
-    depth: usize,
-) -> Option<std::path::PathBuf> {
-    if depth == 0 || !root.exists() || !root.is_dir() {
-        return None;
-    }
-
-    let mut best: Option<(std::path::PathBuf, usize)> = None;
-
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_lowercase())
-            .unwrap_or_default();
-
-        if !target_ext.is_empty() && ext != target_ext {
-            continue;
-        }
-
-        let Some(candidate_stem_raw) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let candidate_stem = normalize_stem_for_compare(candidate_stem_raw);
-
-        if candidate_stem.is_empty() {
-            continue;
-        }
-
-        let mut local_best_score = 0usize;
-        for target in target_stems_normalized {
-            let score = similarity_score(&candidate_stem, target);
-            if score > local_best_score {
-                local_best_score = score;
-            }
-        }
-
-        let min_target_len = target_stems_normalized
-            .iter()
-            .map(|s| s.len())
-            .filter(|len| *len > 0)
-            .min()
-            .unwrap_or(0);
-        let threshold = (min_target_len * 6) / 10;
-
-        if local_best_score >= threshold && threshold > 0 {
-            if let Some((_, best_score)) = &best {
-                if local_best_score > *best_score {
-                    best = Some((path.clone(), local_best_score));
-                }
-            } else {
-                best = Some((path.clone(), local_best_score));
-            }
-        }
-    }
-
-    if let Some((path, _)) = best {
+    let path = std::path::PathBuf::from(&normalized);
+    if path.is_file() {
         return Some(path);
     }
-
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_recursive_fuzzy(
-                &path,
-                target_ext,
-                target_stems_normalized,
-                depth - 1,
-            ) {
-                return Some(found);
-            }
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    let sanitized = sanitize_filename_for_windows(name);
+    if sanitized != name {
+        let candidate = parent.join(&sanitized);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-
     None
 }
 
-fn find_file_in_fallback_locations(
-    target: &std::path::Path,
-    configured_download_dir: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    let file_name = target.file_name().and_then(|n| n.to_str())?;
-    let target_stem_raw = target.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-    let target_ext = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .unwrap_or_default();
-
-    let mut target_names_lower = vec![file_name.to_lowercase()];
-    let mut target_stems_normalized = vec![normalize_stem_for_compare(target_stem_raw)];
-
-    let sanitized = sanitize_filename_for_windows(file_name);
-    let sanitized_lower = sanitized.to_lowercase();
-    if !sanitized_lower.is_empty() && !target_names_lower.iter().any(|n| n == &sanitized_lower) {
-        target_names_lower.push(sanitized_lower);
-    }
-
-    let sanitized_stem = target
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(sanitize_filename_for_windows)
-        .unwrap_or_default();
-    let sanitized_stem_normalized = normalize_stem_for_compare(&sanitized_stem);
-    if !sanitized_stem_normalized.is_empty()
-        && !target_stems_normalized
-            .iter()
-            .any(|s| s == &sanitized_stem_normalized)
-    {
-        target_stems_normalized.push(sanitized_stem_normalized);
-    }
-
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
-            roots.push(parent.to_path_buf());
-        }
-    }
-
-    if let Some(cfg) = configured_download_dir {
-        let cfg = normalize_user_path(cfg);
-        let cfg_path = std::path::PathBuf::from(cfg);
-        if cfg_path.exists() {
-            roots.push(cfg_path);
-        }
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if let Some(downloads) = dirs::download_dir() {
-            if downloads.exists() {
-                roots.push(downloads);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let win_downloads = std::path::PathBuf::from(profile).join("Downloads");
-            if win_downloads.exists() {
-                roots.push(win_downloads);
-            }
-        }
-    }
-
-    roots.sort();
-    roots.dedup();
-
-    for root in roots {
-        for name in &target_names_lower {
-            let direct = root.join(name);
-            if direct.exists() && direct.is_file() {
-                return Some(direct);
-            }
-        }
-
-        if let Some(found) = find_file_recursive_by_name(&root, &target_names_lower, 3) {
-            return Some(found);
-        }
-
-        if let Some(found) = find_file_recursive_fuzzy(
-            &root,
-            &target_ext,
-            &target_stems_normalized,
-            4,
-        ) {
-            return Some(found);
-        }
-    }
-
-    None
-}
-
-fn fallback_search_roots(configured_download_dir: Option<&str>) -> Vec<std::path::PathBuf> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Some(cfg) = configured_download_dir {
-        let cfg = normalize_user_path(cfg);
-        let cfg_path = std::path::PathBuf::from(cfg);
-        if cfg_path.exists() {
-            roots.push(cfg_path);
-        }
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        if let Some(downloads) = dirs::download_dir() {
-            if downloads.exists() {
-                roots.push(downloads);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let win_downloads = std::path::PathBuf::from(profile).join("Downloads");
-            if win_downloads.exists() {
-                roots.push(win_downloads);
-            }
-        }
-    }
-
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
-fn find_file_by_title_in_fallback_locations(
-    title: &str,
-    configured_download_dir: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    let normalized_title = normalize_stem_for_compare(title);
-    if normalized_title.is_empty() {
-        return None;
-    }
-
-    let target_stems = vec![normalized_title, normalize_stem_for_compare(&sanitize_filename_for_windows(title))];
-    let roots = fallback_search_roots(configured_download_dir);
-
-    for root in roots {
-        if let Some(found) = find_file_recursive_fuzzy(&root, "", &target_stems, 4) {
-            return Some(found);
-        }
-    }
-
-    None
-}
-
+/// Removes a download from the history. Returns `true` when a file was deleted
+/// from disk. A missing file is not an error: the history entry is still removed.
 #[tauri::command]
 pub async fn delete_download(
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
+    dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
     id: String,
     delete_file: bool,
-) -> Result<(), String> {
-    let (file_path_to_delete, title_to_delete, configured_download_dir): (Option<String>, Option<String>, Option<String>) = if delete_file {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let downloads = db_lock.get_downloads().map_err(|e| e.to_string())?;
-        let row = downloads.iter().find(|d| d["id"].as_str() == Some(&id));
-        let file_path = row
-            .and_then(|d| d["filePath"].as_str())
-            .filter(|p| !p.trim().is_empty())
-            .map(String::from);
-        let title = row
-            .and_then(|d| d["title"].as_str())
-            .filter(|t| !t.trim().is_empty())
-            .map(String::from);
-        let download_dir = db_lock
-            .get_setting("download_path")
-            .map_err(|e| e.to_string())?
-            .filter(|v| !v.trim().is_empty());
-        (file_path, title, download_dir)
-    } else {
-        (None, None, None)
-    };
-
-    if delete_file {
-        let mut resolved_file: Option<std::path::PathBuf> = None;
-        let mut normalized_original_path = String::new();
-
-        if let Some(ref path) = file_path_to_delete {
-            log::info!("[delete_download] Attempting to delete file: {}", path);
-            let normalized = normalize_user_path(path);
-            normalized_original_path = normalized.clone();
-            log::info!("[delete_download] Normalized path: {}", normalized);
-
-            let mut file_path = std::path::PathBuf::from(&normalized);
-            if !file_path.exists() {
-                if let Some(similar) = find_similar_file(&file_path) {
-                    file_path = similar;
-                } else if let Some(found) = find_file_in_fallback_locations(
-                    &file_path,
-                    configured_download_dir.as_deref(),
-                ) {
-                    file_path = found;
-                }
-            }
-
-            if file_path.exists() && file_path.is_file() {
-                resolved_file = Some(file_path);
-            }
-        }
-
-        if resolved_file.is_none() {
-            if let Some(ref title) = title_to_delete {
-                resolved_file = find_file_by_title_in_fallback_locations(
-                    title,
-                    configured_download_dir.as_deref(),
-                );
-            }
-        }
-
-        let file_to_delete = if let Some(path) = resolved_file {
-            path
+) -> Result<bool, String> {
+    // Stop the process first so the file is not locked / recreated.
+    let was_active = {
+        let dm = dl.lock().await;
+        if let Some(active) = dm.active.get(&id) {
+            let _ = active.cancel_token.send(true);
+            true
         } else {
-            let details = if !normalized_original_path.is_empty() {
-                normalized_original_path
-            } else if let Some(title) = title_to_delete {
-                format!("title='{}'", title)
-            } else {
-                "unknown path/title".to_string()
-            };
-            return Err(format!("File not found on disk: {}", details));
-        };
-
-        std::fs::remove_file(&file_to_delete)
-            .map_err(|e| format!("Failed to delete file '{}': {}", file_to_delete.display(), e))?;
-        log::info!("[delete_download] File deleted successfully: {}", file_to_delete.display());
+            false
+        }
+    };
+    if was_active {
+        // Give yt-dlp a moment to exit and release file handles (Windows).
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
 
-    let db_lock = db.lock().map_err(|e| e.to_string())?;
-    db_lock.delete_download(&id).map_err(|e| e.to_string())?;
-    Ok(())
+    let recorded_path = {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock
+            .get_download_core(&id)
+            .map_err(|e| e.to_string())?
+            .map(|r| r.file_path)
+            .unwrap_or_default()
+    };
+
+    let mut deleted = false;
+    if delete_file && !recorded_path.trim().is_empty() {
+        if let Some(file) = resolve_recorded_file(&recorded_path) {
+            std::fs::remove_file(&file)
+                .map_err(|e| format!("Failed to delete file '{}': {}", file.display(), e))?;
+            log::info!("[delete_download] File deleted: {}", file.display());
+            deleted = true;
+        } else {
+            log::warn!("[delete_download] File not found on disk, removing entry only: {}", recorded_path);
+        }
+    }
+
+    {
+        let db_lock = db.lock().map_err(|e| e.to_string())?;
+        db_lock.delete_download(&id).map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("download-removed", serde_json::json!({ "id": id }));
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -1525,10 +1525,31 @@ pub async fn get_settings(db: State<'_, Arc<Mutex<Database>>>) -> Result<serde_j
 
 #[tauri::command]
 pub async fn save_setting(
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
+    scheduler: State<'_, Arc<tokio::sync::Mutex<crate::rss_scheduler::RssScheduler>>>,
     key: String,
     value: String,
 ) -> Result<(), String> {
+    // Apply side effects first so a failure doesn't leave the DB out of sync.
+    match key.as_str() {
+        "auto_launch" => {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let launcher = app.autolaunch();
+                let result = if value == "true" { launcher.enable() } else { launcher.disable() };
+                result.map_err(|e| format!("Failed to update launch at startup: {}", e))?;
+            }
+        }
+        "rss_check_interval" => {
+            let minutes = value.trim().parse::<u64>().unwrap_or(60);
+            scheduler.lock().await.set_interval(minutes).await;
+        }
+        _ => {}
+    }
+    let _ = &app;
+
     let db_lock = db.lock().map_err(|e| e.to_string())?;
     db_lock
         .save_setting(&key, &value)
@@ -1764,6 +1785,20 @@ pub async fn check_feed(
 }
 
 
+/// A link shared to YTDL from another app ("Share → YTDL"), consumed once.
+#[tauri::command]
+pub async fn take_shared_url(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        return Ok(crate::android_ytdl::take_shared_text(&app).await);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // Desktop: the newest ytdl:// link (see deeplink.rs).
+        Ok(app.state::<crate::deeplink::PendingLink>().take())
+    }
+}
+
 #[tauri::command]
 pub fn get_platform() -> String {
     std::env::consts::OS.to_string()
@@ -1792,73 +1827,112 @@ pub async fn open_external(url: String) -> Result<(), String> {
     }
 }
 
+/// Opens a downloaded file with the default app.
+/// Returns `true` when the exact file was opened, `false` when the file is gone
+/// and its folder was opened instead. Never opens a "similar looking" file.
 #[tauri::command]
-pub async fn open_path(
-    db: State<'_, Arc<Mutex<Database>>>,
-    path: String,
-) -> Result<(), String> {
-    // Validate path: block obviously malicious patterns
+pub async fn open_path(path: String) -> Result<bool, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("Path cannot be empty".to_string());
     }
-    
-    log::info!("[open_path] Original path: {}", trimmed);
     let normalized = normalize_user_path(trimmed);
-    log::info!("[open_path] Normalized path: {}", normalized);
 
     // On Android, open::that() doesn't work — use Android intents via JNI
     #[cfg(target_os = "android")]
     {
-        return crate::android_bridge::open_file_path(&normalized)
-            .and_then(|ok| {
-                if ok { 
-                    log::info!("[open_path] Successfully opened on Android: {}", normalized);
-                    Ok(()) 
-                } else { 
-                    log::error!("[open_path] Failed to open on Android: {}", normalized);
-                    Err("Could not open file on Android".to_string()) 
-                }
-            });
+        return crate::android_bridge::open_file_path(&normalized).and_then(|ok| {
+            if ok {
+                Ok(true)
+            } else {
+                Err("Could not open file on Android".to_string())
+            }
+        });
     }
 
     #[cfg(not(target_os = "android"))]
     {
-        let configured_download_dir = db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get_setting("download_path")
-            .map_err(|e| e.to_string())?
-            .filter(|v| !v.trim().is_empty());
         let target = std::path::PathBuf::from(&normalized);
-        log::info!("[open_path] Checking if file exists: {}", target.display());
-
-        if target.exists() {
-            log::info!("[open_path] File exists, opening: {}", target.display());
-            return open::that(&target)
-                .map_err(|e| format!("Failed to open '{}': {}", target.display(), e));
-        }
-
-        if target.is_dir() {
-            return open::that(&target)
-                .map_err(|e| format!("Failed to open directory '{}': {}", target.display(), e));
-        }
-
-        log::warn!("[open_path] File not found, searching for similar: {}", target.display());
-        if let Some(similar) = find_similar_file(&target) {
-            log::info!("[open_path] Found similar file, opening: {}", similar.display());
-            return open::that(&similar)
-                .map_err(|e| format!("Failed to open '{}': {}", similar.display(), e));
-        }
-
-        if let Some(found) = find_file_in_fallback_locations(&target, configured_download_dir.as_deref()) {
-            log::info!("[open_path] Found file in fallback location, opening: {}", found.display());
+        let resolved = if target.is_dir() {
+            Some(target.clone())
+        } else {
+            resolve_recorded_file(&normalized)
+        };
+        if let Some(found) = resolved {
             return open::that(&found)
+                .map(|_| true)
                 .map_err(|e| format!("Failed to open '{}': {}", found.display(), e));
         }
+        if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+            log::warn!("[open_path] '{}' not found, opening its folder", normalized);
+            return open::that(parent)
+                .map(|_| false)
+                .map_err(|e| format!("Failed to open '{}': {}", parent.display(), e));
+        }
+        Err(format!("Path not found: {}", normalized))
+    }
+}
 
-        log::error!("[open_path] No file or directory found for: {}", normalized);
-        Err(format!("Failed to open '{}': path not found", normalized))
+/// Opens the file manager with the file selected ("Show in folder").
+/// Falls back to opening the containing folder when selection isn't supported
+/// or the file no longer exists.
+#[tauri::command]
+pub async fn reveal_path(path: String) -> Result<(), String> {
+    let normalized = normalize_user_path(path.trim());
+    if normalized.is_empty() {
+        return Err("Path cannot be empty".to_string());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let parent = std::path::Path::new(&normalized)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(normalized.clone());
+        return crate::android_bridge::open_file_path(&parent)
+            .and_then(|ok| if ok { Ok(()) } else { Err("Could not open folder".to_string()) });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let file = resolve_recorded_file(&normalized);
+
+        #[cfg(target_os = "windows")]
+        if let Some(ref f) = file {
+            use std::os::windows::process::CommandExt;
+            // explorer expects exactly: /select,"C:\path with spaces\file.mp4"
+            // (its exit code is 1 even on success, so only spawn errors count)
+            return std::process::Command::new("explorer")
+                .raw_arg(format!("/select,\"{}\"", f.display()))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to open Explorer: {}", e));
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(ref f) = file {
+            return std::process::Command::new("open")
+                .arg("-R")
+                .arg(f)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Failed to open Finder: {}", e));
+        }
+
+        // Linux (no portable "select" API) or missing file: open the folder.
+        let target = file.unwrap_or_else(|| std::path::PathBuf::from(&normalized));
+        let folder = if target.is_dir() {
+            target
+        } else {
+            target
+                .parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| format!("Path not found: {}", normalized))?
+        };
+        if !folder.is_dir() {
+            return Err(format!("Folder not found: {}", folder.display()));
+        }
+        open::that(&folder).map_err(|e| format!("Failed to open '{}': {}", folder.display(), e))
     }
 }
 
@@ -1875,9 +1949,20 @@ pub async fn get_stream_url(
 ) -> Result<serde_json::Value, String> {
     validate_url(&url)?;
 
-    // On Android, use Termux to run yt-dlp -j for stream extraction.
+    // On Android: the embedded yt-dlp, Termux only if it failed to start.
     #[cfg(target_os = "android")]
     {
+        if crate::android_ytdl::is_ready(&_app).await {
+            let args = ["-j", "--no-download", "--no-warnings", "--no-playlist", url.as_str()]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let json = crate::android_ytdl::json(&_app, "stream", args)
+                .await
+                .map_err(|e| e.to_string())?;
+            return parse_stream_json(&json);
+        }
+
         let (installed, has_perm) = crate::android_bridge::termux_info();
         if !installed || !has_perm {
             return Err("Stream playback requires Termux. Please complete Android setup first.".to_string());
@@ -1930,13 +2015,10 @@ pub async fn get_stream_url(
 
     let ytdlp = download::get_ytdlp_path(&_app);
 
-    // Get browser cookies setting for bypassing restrictions
-    let browser_cookies = {
+    // Same sign-in as downloads, so private/age-gated videos also play.
+    let cookie_args = {
         let db_lock = _db.lock().map_err(|e| e.to_string())?;
-        db_lock
-            .get_setting("browser_cookies")
-            .unwrap_or(None)
-            .unwrap_or_else(|| "none".to_string())
+        crate::cookies::cookie_args_from_db(&db_lock)
     };
 
     let mut args = vec![
@@ -1947,10 +2029,7 @@ pub async fn get_stream_url(
         url.clone(),
     ];
 
-    if browser_cookies != "none" && !browser_cookies.is_empty() {
-        args.insert(0, "--cookies-from-browser".to_string());
-        args.insert(1, browser_cookies);
-    }
+    args.splice(0..0, cookie_args);
 
     let output = download::create_hidden_command(&ytdlp)
         .args(&args)
@@ -1973,6 +2052,26 @@ pub async fn get_stream_url(
 
 /// Parse yt-dlp JSON output into stream info for the video player.
 /// Shared between Android (Termux) and Desktop (direct yt-dlp) code paths.
+/// How well a WebView plays a video codec: H.264 plays everywhere, VP9 on
+/// most devices, AV1 needs a recent decoder (many phones and Windows without
+/// the AV1 extension lack it). Higher is safer.
+fn codec_rank(vcodec: &str) -> u8 {
+    if vcodec.starts_with("avc1") || vcodec.starts_with("h264") {
+        3
+    } else if vcodec.starts_with("vp9") || vcodec.starts_with("vp09") {
+        2
+    } else if vcodec.starts_with("av01") {
+        1
+    } else {
+        0
+    }
+}
+
+/// A format the `<video>` element can open directly (not an HLS/DASH manifest).
+fn is_direct_http(f: &serde_json::Value) -> bool {
+    matches!(f["protocol"].as_str(), None | Some("https") | Some("http"))
+}
+
 fn parse_stream_json(json: &serde_json::Value) -> Result<serde_json::Value, String> {
     // Extract best video+audio or combined format URL
     let mut video_url = String::new();
@@ -2004,15 +2103,25 @@ fn parse_stream_json(json: &serde_json::Value) -> Result<serde_json::Value, Stri
             let height = f["height"].as_i64().unwrap_or(0);
             let tbr = f["tbr"].as_f64().unwrap_or(0.0);
             let url_str = f["url"].as_str().unwrap_or("");
-            
-            if url_str.is_empty() {
+
+            if url_str.is_empty() || !is_direct_http(f) {
                 continue;
             }
 
-            // Video-only stream
-            if vcodec != "none" && acodec == "none" && height > best_video_height {
-                best_video = Some(f);
-                best_video_height = height;
+            // Video-only stream: highest resolution, then the safest codec.
+            if vcodec != "none" && acodec == "none" {
+                let better = match best_video {
+                    None => true,
+                    Some(b) => {
+                        height > best_video_height
+                            || (height == best_video_height
+                                && codec_rank(vcodec) > codec_rank(b["vcodec"].as_str().unwrap_or("")))
+                    }
+                };
+                if better {
+                    best_video = Some(f);
+                    best_video_height = height;
+                }
             }
 
             // Audio-only stream
@@ -2022,10 +2131,12 @@ fn parse_stream_json(json: &serde_json::Value) -> Result<serde_json::Value, Stri
             }
 
             // Combined stream (video + audio)
-            if vcodec != "none" && acodec != "none" && height > 0 {
-                if combined_url.is_empty() || height >= 720 {
-                    combined_url = url_str.to_string();
-                }
+            if vcodec != "none"
+                && acodec != "none"
+                && height > 0
+                && (combined_url.is_empty() || height >= 720)
+            {
+                combined_url = url_str.to_string();
             }
         }
 
@@ -2040,20 +2151,32 @@ fn parse_stream_json(json: &serde_json::Value) -> Result<serde_json::Value, Stri
     // Build list of available qualities
     let mut qualities: Vec<serde_json::Value> = Vec::new();
     if let Some(formats) = json["formats"].as_array() {
-        let mut seen_heights = std::collections::HashSet::new();
-        for f in formats.iter().rev() {
+        // One entry per height: the most playable codec, then the higher fps.
+        let mut by_height: std::collections::HashMap<i64, &serde_json::Value> =
+            std::collections::HashMap::new();
+        for f in formats.iter() {
             let vcodec = f["vcodec"].as_str().unwrap_or("none");
             let height = f["height"].as_i64().unwrap_or(0);
             let url_str = f["url"].as_str().unwrap_or("");
-            
-            if vcodec == "none" || height == 0 || url_str.is_empty() {
-                continue;
-            }
-            if seen_heights.contains(&height) {
-                continue;
-            }
-            seen_heights.insert(height);
 
+            if vcodec == "none" || height == 0 || url_str.is_empty() || !is_direct_http(f) {
+                continue;
+            }
+            let key = |x: &serde_json::Value| {
+                (
+                    codec_rank(x["vcodec"].as_str().unwrap_or("")),
+                    (x["fps"].as_f64().unwrap_or(0.0) * 100.0) as i64,
+                )
+            };
+            match by_height.get(&height) {
+                Some(cur) if key(cur) >= key(f) => {}
+                _ => {
+                    by_height.insert(height, f);
+                }
+            }
+        }
+        for (height, f) in by_height {
+            let url_str = f["url"].as_str().unwrap_or("");
             qualities.push(serde_json::json!({
                 "height": height,
                 "url": url_str,
@@ -2198,124 +2321,100 @@ pub async fn set_download_priority(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn pause_all_downloads(
-    db: State<'_, Arc<Mutex<Database>>>,
-    dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
-) -> Result<u32, String> {
-    let downloads = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock.get_downloads().map_err(|e| e.to_string())?
-    };
-
-    let active_ids: Vec<String> = downloads
+fn download_ids_with_status(db: &Arc<Mutex<Database>>, statuses: &[&str]) -> Result<Vec<String>, String> {
+    let db_lock = db.lock().map_err(|e| e.to_string())?;
+    let downloads = db_lock.get_downloads().map_err(|e| e.to_string())?;
+    Ok(downloads
         .iter()
-        .filter(|d| {
-            let status = d["status"].as_str().unwrap_or("");
-            status == "downloading" || status == "queued" || status == "merging"
-        })
+        .filter(|d| statuses.contains(&d["status"].as_str().unwrap_or("")))
         .filter_map(|d| d["id"].as_str().map(String::from))
-        .collect();
+        .collect())
+}
 
-    let mut paused_count = 0u32;
-    for id in active_ids {
-        {
-            let dm = dl.lock().await;
-            if let Some(active) = dm.active.get(&id) {
-                let _ = active.cancel_token.send(true);
-            }
+fn shared_state(app: &AppHandle) -> (Arc<Mutex<Database>>, Arc<tokio::sync::Mutex<DownloadManager>>) {
+    (
+        app.state::<Arc<Mutex<Database>>>().inner().clone(),
+        app.state::<Arc<tokio::sync::Mutex<DownloadManager>>>().inner().clone(),
+    )
+}
+
+/// Pause every running/queued download (IPC command and tray menu).
+pub async fn pause_all(app: &AppHandle) -> Result<u32, String> {
+    let (db, dl) = shared_state(app);
+    let ids = download_ids_with_status(
+        &db,
+        &["downloading", "queued", "merging", "recording", "waiting", "retrying"],
+    )?;
+    let mut count = 0u32;
+    for id in ids {
+        if stop_download(app, &db, &dl, &id, "paused").await.is_ok() {
+            count += 1;
         }
-
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let _ = db_lock.update_download_status(&id, "paused");
-        paused_count += 1;
     }
-
-    Ok(paused_count)
+    Ok(count)
 }
 
 #[tauri::command]
-pub async fn resume_all_downloads(
-    app: AppHandle,
-    db: State<'_, Arc<Mutex<Database>>>,
-    dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
-) -> Result<u32, String> {
-    let downloads = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock.get_downloads().map_err(|e| e.to_string())?
-    };
+pub async fn pause_all_downloads(app: AppHandle) -> Result<u32, String> {
+    pause_all(&app).await
+}
 
-    let paused_ids: Vec<String> = downloads
-        .iter()
-        .filter(|d| d["status"].as_str() == Some("paused"))
-        .filter_map(|d| d["id"].as_str().map(String::from))
-        .collect();
+#[tauri::command]
+pub async fn resume_all_downloads(app: AppHandle) -> Result<u32, String> {
+    resume_all(&app).await
+}
 
-    let mut resumed_count = 0u32;
-    let db_arc = db.inner().clone();
-    let dl_arc = dl.inner().clone();
-    for id in paused_ids {
-        // Get URL and format_id for this download
-        let (url, format_id) = {
-            let db_lock = db.lock().map_err(|e| e.to_string())?;
-            let downloads = db_lock.get_downloads().map_err(|e| e.to_string())?;
-            if let Some(dl_entry) = downloads.iter().find(|d| d["id"].as_str() == Some(&id)) {
-                let url = dl_entry["url"].as_str().map(String::from).unwrap_or_default();
-                let format_id = dl_entry["formatId"].as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                (url, format_id)
-            } else {
-                continue;
-            }
+/// Resume every paused download (IPC command and tray menu).
+pub async fn resume_all(app: &AppHandle) -> Result<u32, String> {
+    let (db_arc, _) = shared_state(app);
+    let ids = download_ids_with_status(&db_arc, &["paused"])?;
+    Ok(resume_ids(app, ids).await)
+}
+
+/// Queues the given downloads again (resume all, and downloads interrupted
+/// by quitting the app). Returns how many were queued.
+pub async fn resume_ids(app: &AppHandle, ids: Vec<String>) -> u32 {
+    let (db_arc, dl_arc) = shared_state(app);
+    let db = &db_arc;
+    let mut count = 0u32;
+    for id in ids {
+        let core = match db.lock() {
+            Ok(db_lock) => db_lock.get_download_core(&id).ok().flatten(),
+            Err(_) => None,
         };
+        let Some(crate::db::DownloadCore { url, format_id, .. }) = core else { continue };
         if url.is_empty() {
             continue;
         }
-        // Use start_download_existing to properly restart the download process
-        if start_download_existing(app.clone(), db_arc.clone(), dl_arc.clone(), id, url, format_id).await.is_ok() {
-            resumed_count += 1;
+        let fmt = if format_id.is_empty() { None } else { Some(format_id) };
+        // The queue respects max_concurrent_downloads, so resuming many is safe.
+        if enqueue_download(app.clone(), db_arc.clone(), dl_arc.clone(), id, url, fmt)
+            .await
+            .is_ok()
+        {
+            count += 1;
         }
     }
-
-    let _ = app.emit("downloads-resumed", serde_json::json!({ "count": resumed_count }));
-    Ok(resumed_count)
+    count
 }
 
 #[tauri::command]
 pub async fn cancel_all_downloads(
+    app: AppHandle,
     db: State<'_, Arc<Mutex<Database>>>,
     dl: State<'_, Arc<tokio::sync::Mutex<DownloadManager>>>,
 ) -> Result<u32, String> {
-    let downloads = {
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        db_lock.get_downloads().map_err(|e| e.to_string())?
-    };
-
-    let active_ids: Vec<String> = downloads
-        .iter()
-        .filter(|d| {
-            let status = d["status"].as_str().unwrap_or("");
-            status == "downloading" || status == "paused" || status == "pending"
-        })
-        .filter_map(|d| d["id"].as_str().map(String::from))
-        .collect();
-
-    let mut cancelled_count = 0u32;
-    for id in active_ids {
-        // Cancel the active download process first
-        {
-            let mut dl_lock = dl.lock().await;
-            dl_lock.cancel(&id);
+    let ids = download_ids_with_status(
+        db.inner(),
+        &["downloading", "queued", "merging", "paused", "pending", "recording", "waiting", "retrying"],
+    )?;
+    let mut count = 0u32;
+    for id in ids {
+        if stop_download(&app, db.inner(), dl.inner(), &id, "cancelled").await.is_ok() {
+            count += 1;
         }
-        // Then update DB status (separate lock to avoid deadlock)
-        let db_lock = db.lock().map_err(|e| e.to_string())?;
-        let _ = db_lock.update_download_status(&id, "cancelled");
-        drop(db_lock);
-        cancelled_count += 1;
     }
-
-    Ok(cancelled_count)
+    Ok(count)
 }
 
 // ────────────────────────────────── Termux download metadata extraction ──────────────────────────────────
@@ -2583,3 +2682,80 @@ pub async fn poll_termux_download_status_pub(
     poll_termux_download_status(app, db, download_id, output_dir).await;
 }
 
+
+#[cfg(test)]
+mod flag_tests {
+    use super::sanitize_ytdlp_flags;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn keeps_allowed_pairs_and_switches() {
+        let out = sanitize_ytdlp_flags(&v(&["-f", "bestaudio", "--embed-subs", "--retries=5"]));
+        assert_eq!(out, v(&["-f", "bestaudio", "--embed-subs", "--retries=5"]));
+    }
+
+    #[test]
+    fn drops_blocked_flag_with_its_value() {
+        let out = sanitize_ytdlp_flags(&v(&["--exec", "calc.exe", "--no-mtime"]));
+        assert_eq!(out, v(&["--no-mtime"]));
+        let out = sanitize_ytdlp_flags(&v(&["--proxy", "socks5://evil", "-x"]));
+        assert_eq!(out, v(&["-x"]));
+    }
+
+    #[test]
+    fn drops_blocked_equals_form_and_stray_values() {
+        let out = sanitize_ytdlp_flags(&v(&["--exec=calc", "https://evil.example/x", "--newline"]));
+        assert_eq!(out, v(&["--newline"]));
+    }
+
+    #[test]
+    fn value_flag_at_end_without_value_is_dropped() {
+        assert!(sanitize_ytdlp_flags(&v(&["-f"])).is_empty());
+    }
+}
+
+/// How many videos the download archive remembers.
+#[tauri::command]
+pub fn archive_count(db: State<'_, Arc<Mutex<Database>>>) -> Result<i64, String> {
+    let db_lock = db.lock().map_err(|e| e.to_string())?;
+    db_lock.archive_count().map_err(|e| e.to_string())
+}
+
+/// Forget every archived video, so playlists and feeds download them again.
+#[tauri::command]
+pub fn archive_clear(db: State<'_, Arc<Mutex<Database>>>) -> Result<(), String> {
+    let db_lock = db.lock().map_err(|e| e.to_string())?;
+    db_lock.archive_clear().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::parse_stream_json;
+    use serde_json::json;
+
+    #[test]
+    fn prefers_playable_codecs_and_skips_manifests() {
+        let info = json!({
+            "title": "t",
+            "formats": [
+                { "format_id": "18", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360, "protocol": "https", "url": "u18" },
+                { "format_id": "137", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "fps": 30, "protocol": "https", "url": "u137" },
+                { "format_id": "248", "vcodec": "vp9", "acodec": "none", "height": 1080, "fps": 30, "protocol": "https", "url": "u248" },
+                { "format_id": "399", "vcodec": "av01.0.08M.08", "acodec": "none", "height": 1080, "fps": 30, "protocol": "https", "url": "u399" },
+                { "format_id": "96", "vcodec": "avc1", "acodec": "mp4a", "height": 1080, "protocol": "m3u8_native", "url": "u96" },
+                { "format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 129.0, "protocol": "https", "url": "u140" }
+            ]
+        });
+        let out = parse_stream_json(&info).unwrap();
+        assert_eq!(out["videoUrl"], "u137");
+        assert_eq!(out["audioUrl"], "u140");
+        assert_eq!(out["combinedUrl"], "u18");
+        let q = out["qualities"].as_array().unwrap();
+        assert_eq!(q[0]["height"], 1080);
+        assert_eq!(q[0]["formatId"], "137");
+        assert!(q.iter().all(|x| x["url"] != "u96"));
+    }
+}

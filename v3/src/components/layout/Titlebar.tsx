@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Minus, Square, X, Copy } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -25,6 +26,7 @@ function tryGetCurrentWindow(): WindowControls | null {
 }
 
 export function TitleBar({ platform }: TitleBarProps) {
+  const { t } = useTranslation();
   const [isMaximized, setIsMaximized] = useState(false);
   const detectedPlatform =
     platform ||
@@ -84,13 +86,15 @@ export function TitleBar({ platform }: TitleBarProps) {
   const appWindow = tryGetCurrentWindow() ?? fallbackWindow;
 
   return (
-    <div className="titlebar-drag flex justify-end pt-3 pr-4">
+    <div className="titlebar-drag flex justify-end pt-3 pe-4">
       <div className="titlebar-no-drag flex items-center gap-1">
         <Button
           variant="ghost"
           size="icon"
           className="h-8 w-8 rounded-lg hover:bg-muted"
           onClick={() => appWindow.minimize()}
+          aria-label={t("window.minimize")}
+          title={t("window.minimize")}
         >
           <Minus className="h-4 w-4" />
         </Button>
@@ -99,6 +103,8 @@ export function TitleBar({ platform }: TitleBarProps) {
           size="icon"
           className="h-8 w-8 rounded-lg hover:bg-muted"
           onClick={() => appWindow.toggleMaximize()}
+          aria-label={isMaximized ? t("window.restore") : t("window.maximize")}
+          title={isMaximized ? t("window.restore") : t("window.maximize")}
         >
           {isMaximized ? (
             <Copy className="h-3.5 w-3.5 rotate-180" />
@@ -111,6 +117,8 @@ export function TitleBar({ platform }: TitleBarProps) {
           size="icon"
           className="h-8 w-8 rounded-lg hover:bg-red-500 hover:text-white"
           onClick={() => appWindow.close()}
+          aria-label={t("window.close")}
+          title={t("window.close")}
         >
           <X className="h-4 w-4" />
         </Button>

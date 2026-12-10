@@ -15,6 +15,8 @@ export const downloadLoadingAtom = atom(false);
 export const videoInfoAtom = atom<VideoInfo | null>(null);
 export const showQualityDialogAtom = atom(false);
 export const pendingUrlAtom = atom("");
+/** Link received via Android "Share → YTDL", consumed by the Download page. */
+export const sharedUrlAtom = atom<string | null>(null);
 
 // ─── RSS State ──────────────────────────────────────────
 export const feedsAtom = atom<RssFeed[]>([]);
@@ -27,7 +29,7 @@ export const settingsAtom = atom<AppSettings>({
   speedLimit: 0, // 0 = unlimited
   autoStartDownloads: true,
   theme: "system",
-  language: "en",
+  language: "system",
   notifications: true,
   closeToTray: false,
   autoLaunch: false,
@@ -37,11 +39,21 @@ export const settingsAtom = atom<AppSettings>({
   embedThumbnail: true,
   embedMetadata: true,
   browserForCookies: "none",
+  cookiesFile: "",
   configPath: "",
   ytdlpFlags: "",
   rssCheckInterval: 60,
   rssNotifications: true,
   rssAutoDownload: false,
+  fileLayout: "flat",
+  playlistFolders: true,
+  skipDownloaded: true,
+  resumeOnStart: true,
+  subtitles: "off",
+  subtitleLangs: "",
+  sponsorblock: "off",
+  autoUpdateYtdlp: true,
+  remoteEnabled: false,
 });
 export const settingsLoadedAtom = atom(false);
 

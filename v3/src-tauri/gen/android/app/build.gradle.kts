@@ -107,7 +107,12 @@ rust {
     rootDirRel = "../../../"
 }
 
+// Embedded yt-dlp + Python + ffmpeg (GPL-3.0 → the Android build is GPL, see ANDROID_LICENSE.md)
+val youtubedlAndroid = "0.18.1"
+
 dependencies {
+    implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")
@@ -119,16 +124,13 @@ dependencies {
 
 apply(from = "tauri.build.gradle.kts")
 
+// The old Termux-era Linux binaries (npm run android:libs) are optional now:
+// yt-dlp/ffmpeg come from youtubedl-android. Keep only an informational note.
 tasks.named("preBuild") {
     doFirst {
         val abiDir = file("src/main/jniLibs/arm64-v8a")
-        val required = listOf("libytdlp.so", "libffmpeg.so", "libffprobe.so")
-        val missing = required.filter { !file("${abiDir.path}/$it").exists() }
-        if (missing.isNotEmpty()) {
-            throw GradleException(
-                "Missing bundled Android tool binaries in ${abiDir.path}: ${missing.joinToString(", ")}. " +
-                    "Run: npm run android:libs"
-            )
+        if (!file("${abiDir.path}/libytdlp.so").exists()) {
+            println("[YTDL Android] No legacy jniLibs binaries — using embedded youtubedl-android.")
         }
     }
 }

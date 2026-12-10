@@ -70,6 +70,11 @@ async fn try_exec_version(program: &str, version_flag: &str) -> bool {
 
 #[tauri::command]
 pub async fn check_ytdlp(app: AppHandle) -> Result<bool, String> {
+    // Embedded yt-dlp (youtubedl-android) covers yt-dlp AND ffmpeg.
+    #[cfg(target_os = "android")]
+    if crate::android_ytdl::is_ready(&app).await {
+        return Ok(true);
+    }
     let ytdlp = download::get_ytdlp_path(&app);
     log::info!("[check_ytdlp] Resolved path: {}", ytdlp);
 
@@ -221,6 +226,10 @@ pub async fn check_ytdlp(app: AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn check_ffmpeg(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    if crate::android_ytdl::is_ready(&app).await {
+        return Ok(true);
+    }
     let ffmpeg = download::get_ffmpeg_path(&app);
     log::info!("[check_ffmpeg] Resolved path: {}", ffmpeg);
 
@@ -969,6 +978,13 @@ pub fn get_app_version() -> String {
 /// Get currently installed yt-dlp version
 #[tauri::command]
 pub async fn get_ytdlp_version(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let status = crate::android_ytdl::status(&app).await;
+        if status.ready {
+            return status.version.ok_or_else(|| "unknown".to_string());
+        }
+    }
     let ytdlp = download::get_ytdlp_path(&app);
     let output = download::create_hidden_command(&ytdlp)
         .arg("--version")
@@ -1013,7 +1029,12 @@ pub async fn get_ytdlp_latest_version() -> Result<String, String> {
 /// Update yt-dlp to latest version
 #[tauri::command]
 pub async fn update_ytdlp(app: AppHandle) -> Result<(), String> {
-    // Use the same function as install
+    // Android: update the yt-dlp bundled in youtubedl-android in place.
+    #[cfg(target_os = "android")]
+    if crate::android_ytdl::is_ready(&app).await {
+        return crate::android_ytdl::update(&app).await.map(|_| ());
+    }
+    // Desktop: re-download the latest release (same as install)
     install_ytdlp(app).await
 }
 
@@ -1171,5 +1192,141 @@ pub async fn probe_ytdlp(_app: AppHandle) -> Result<serde_json::Value, String> {
             "works": false,
             "error": "yt-dlp not found",
         }))
+    }
+}
+
+// ────────────────────────────── Deno (JavaScript runtime for YouTube) ──────────────────────────────
+//
+// Since 2025.11 yt-dlp needs a JavaScript runtime to solve YouTube's player
+// challenges; without one some formats silently go missing. Deno is yt-dlp's
+// default because it sandboxes the (untrusted) YouTube code. We install it
+// into the tools folder, which is first on PATH for every yt-dlp process.
+
+/// Installed version of Deno (bundled or on PATH), or None.
+#[tauri::command]
+pub async fn check_deno() -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        // Not available on mobile (handled by the Android plan).
+        return Ok(None);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let output = download::create_hidden_command("deno")
+            .arg("--version")
+            .output()
+            .await;
+        Ok(match output {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().to_string()),
+            _ => None,
+        })
+    }
+}
+
+/// Download the official Deno build, verify its SHA-256 (mandatory), and
+/// unpack the single executable into the tools folder.
+#[tauri::command]
+pub async fn install_deno(app: AppHandle) -> Result<String, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        return Err("Deno is not available on mobile".to_string());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let asset = download::deno_asset_name()
+            .ok_or_else(|| "Deno has no build for this system".to_string())?;
+        let base = "https://github.com/denoland/deno/releases/latest/download";
+        let bin_dir = ensure_tool_bin_dir(&app)?;
+
+        let progress = |status: &str, value: u32| {
+            let _ = app.emit(
+                "install-progress",
+                serde_json::json!({ "tool": "deno", "status": status, "progress": value }),
+            );
+        };
+        progress("downloading", 0);
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", e))?;
+
+        // Checksum first: refuse to install anything we can't verify.
+        let sums = client
+            .get(format!("{}/{}.sha256sum", base, asset))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("Could not download the Deno checksum: {}", e))?
+            .text()
+            .await
+            .map_err(|e| format!("Could not read the Deno checksum: {}", e))?;
+        let expected = download::parse_sha256_file(&sums)
+            .ok_or_else(|| "The Deno checksum file has an unexpected format".to_string())?;
+
+        let bytes = client
+            .get(format!("{}/{}", base, asset))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("Download failed: {}. Please check your internet connection.", e))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read download: {}", e))?;
+        progress("downloading", 80);
+
+        {
+            use sha2::Digest;
+            let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
+            if actual != expected {
+                return Err(format!(
+                    "SHA-256 checksum mismatch for {}. Expected {}, got {}. The download was not installed.",
+                    asset, expected, actual
+                ));
+            }
+        }
+
+        let exe_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+        let dest = bin_dir.join(exe_name);
+        let tmp = bin_dir.join(format!("{}.download", exe_name));
+        // Synchronous unzip in its own scope: the archive must not live across an await.
+        {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_ref()))
+                .map_err(|e| format!("Failed to open the Deno archive: {}", e))?;
+            let mut entry = archive
+                .by_name(exe_name)
+                .map_err(|_| format!("{} not found in the Deno archive", exe_name))?;
+            let mut out = std::fs::File::create(&tmp)
+                .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Failed to unpack Deno: {}", e))?;
+        }
+        // Replace atomically so a running yt-dlp never sees a half-written file.
+        let _ = std::fs::remove_file(&dest);
+        std::fs::rename(&tmp, &dest).map_err(|e| format!("Failed to install Deno: {}", e))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Failed to make Deno executable: {}", e))?;
+        }
+
+        let version = download::create_hidden_command(&dest.to_string_lossy())
+            .arg("--version")
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string()))
+            .ok_or_else(|| "Deno was installed but does not start".to_string())?;
+
+        progress("completed", 100);
+        log::info!("[install_deno] Installed {} at {}", version, dest.display());
+        Ok(version)
     }
 }

@@ -3,14 +3,13 @@ import { useCallback, useEffect, useRef } from "react";
 import { commands } from "@/lib/tauri";
 import { settingsAtom, settingsLoadedAtom } from "@/store/atoms";
 import { useTheme } from "next-themes";
-import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import i18n, { applyLanguage } from "@/i18n";
 
 export function useSettings() {
   const [settings, setSettings] = useAtom(settingsAtom);
   const [loaded, setLoaded] = useAtom(settingsLoadedAtom);
   const { setTheme } = useTheme();
-  const { i18n } = useTranslation();
   const initialized = useRef(false);
 
   const downloadPathRef = useRef(settings.downloadPath);
@@ -28,38 +27,46 @@ export function useSettings() {
         speedLimit: parseInt(raw.speed_limit || "0", 10),
         autoStartDownloads: raw.auto_start_download !== "false",
         theme: (raw.theme || "system") as "light" | "dark" | "system",
-        language: raw.language || "en",
+        language: raw.language || "system",
         notifications: raw.notifications !== "false",
         closeToTray: raw.close_to_tray === "true",
         autoLaunch: raw.auto_launch === "true",
         defaultQuality: raw.default_quality || "best",
         qualityPreset: (raw.quality_preset || "best") as
-          | "best"
-          | "4k"
-          | "1080p"
-          | "720p"
-          | "audio",
+          "best" | "4k" | "1080p" | "720p" | "audio",
         defaultFormat: raw.default_format || "mp4",
         embedThumbnail: raw.embed_thumbnail !== "false",
         embedMetadata: raw.embed_metadata !== "false",
         browserForCookies: raw.browser_cookies || "none",
+        cookiesFile: raw.cookies_file || "",
         configPath: raw.config_file || "",
         ytdlpFlags: raw.ytdlp_flags || "",
         rssCheckInterval: parseInt(raw.rss_check_interval || "60", 10),
         rssNotifications: raw.rss_notifications !== "false",
         rssAutoDownload: raw.rss_auto_download === "true",
+        fileLayout: (raw.file_layout === "channel" ? "channel" : "flat") as
+          "flat" | "channel",
+        playlistFolders: raw.playlist_folders !== "false",
+        skipDownloaded: raw.skip_downloaded !== "false",
+        resumeOnStart: raw.resume_on_start !== "false",
+        subtitles: (raw.subtitles === "embed" ? "embed" : "off") as
+          "off" | "embed",
+        subtitleLangs: raw.subtitle_langs || "",
+        autoUpdateYtdlp: raw.auto_update_ytdlp !== "false",
+        remoteEnabled: raw.remote_enabled === "true",
+        sponsorblock: (["mark", "remove"].includes(raw.sponsorblock)
+          ? raw.sponsorblock
+          : "off") as "off" | "mark" | "remove",
       };
       setSettings(s);
       downloadPathRef.current = s.downloadPath;
       setTheme(s.theme);
-      if (s.language !== i18n.language) {
-        i18n.changeLanguage(s.language);
-      }
+      void applyLanguage(s.language);
       setLoaded(true);
     } catch (err) {
       console.error("Failed to load settings:", err);
     }
-  }, [setSettings, setLoaded, setTheme, i18n]);
+  }, [setSettings, setLoaded, setTheme]);
 
   useEffect(() => {
     if (initialized.current) return;
@@ -88,11 +95,21 @@ export function useSettings() {
           embed_thumbnail: "embedThumbnail",
           embed_metadata: "embedMetadata",
           browser_cookies: "browserForCookies",
+          cookies_file: "cookiesFile",
           config_file: "configPath",
           ytdlp_flags: "ytdlpFlags",
           rss_check_interval: "rssCheckInterval",
           rss_notifications: "rssNotifications",
           rss_auto_download: "rssAutoDownload",
+          file_layout: "fileLayout",
+          playlist_folders: "playlistFolders",
+          skip_downloaded: "skipDownloaded",
+          resume_on_start: "resumeOnStart",
+          subtitles: "subtitles",
+          subtitle_langs: "subtitleLangs",
+          sponsorblock: "sponsorblock",
+          auto_update_ytdlp: "autoUpdateYtdlp",
+          remote_enabled: "remoteEnabled",
         };
         const attrKey = keyMap[key];
         if (attrKey) {
@@ -108,11 +125,16 @@ export function useSettings() {
             "rssNotifications",
             "embedThumbnail",
             "embedMetadata",
+            "playlistFolders",
+            "skipDownloaded",
+            "resumeOnStart",
+            "autoUpdateYtdlp",
           ]);
           const booleanFalseKeys = new Set([
             "closeToTray",
             "autoLaunch",
             "rssAutoDownload",
+            "remoteEnabled",
           ]);
 
           let typed: string | number | boolean = value;
@@ -130,7 +152,7 @@ export function useSettings() {
           }));
         }
       } catch (err) {
-        toast.error(`Failed to save setting: ${err}`);
+        toast.error(i18n.t("messages.saveSettingFailed", { error: String(err) }));
       }
     },
     [setSettings],
@@ -144,7 +166,7 @@ export function useSettings() {
         return path;
       }
     } catch (err) {
-      toast.error(`Failed to select directory: ${err}`);
+      toast.error(i18n.t("messages.selectDirFailed", { error: String(err) }));
     }
     return null;
   }, [saveSetting]);

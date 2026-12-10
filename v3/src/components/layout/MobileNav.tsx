@@ -1,18 +1,31 @@
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useLocation } from "react-router-dom";
+import { m } from "motion/react";
 import { Download, Rss, Mic, Settings, Home, Globe, Info } from "lucide-react";
+import {
+  NAV_ITEM,
+  NAV_ITEM_ACTIVE,
+  NAV_ITEM_IDLE,
+  NAV_PANEL,
+  NAV_PILL,
+  NAV_SPRING,
+} from "./navStyles";
 
 const navItems = [
   { path: "/", icon: Home, labelKey: "nav.home" },
-  { path: "/download", icon: Download, labelKey: "nav.download" },
+  { path: "/download", icon: Download, labelKey: "nav.downloadShort" },
   { path: "/rss", icon: Rss, labelKey: "nav.rss" },
-  { path: "/transcribe", icon: Mic, labelKey: "nav.transcribe" },
-  { path: "/supported", icon: Globe, labelKey: "nav.supportedSites" },
-  { path: "/settings", icon: Settings, labelKey: "nav.settings" },
-  { path: "/about", icon: Info, labelKey: "nav.about" },
+  { path: "/transcribe", icon: Mic, labelKey: "nav.transcribeShort" },
+  { path: "/supported", icon: Globe, labelKey: "nav.sites" },
+  { path: "/settings", icon: Settings, labelKey: "nav.settingsShort" },
+  { path: "/about", icon: Info, labelKey: "nav.aboutShort" },
 ];
 
+/**
+ * Phone navigation: the same floating panel and items as the desktop sidebar,
+ * laid out horizontally with labels (there are no tooltips on touch).
+ */
 export function MobileNav() {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -20,42 +33,60 @@ export function MobileNav() {
   const currentPath = location.pathname;
 
   return (
-    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-background/90 backdrop-blur-xl border-t border-border/50 pb-[env(safe-area-inset-bottom)]">
-      <div className="flex items-center justify-between px-2 pt-2 pb-1 relative overflow-hidden">
+    <nav
+      aria-label={t("messages.navMain")}
+      className="md:hidden fixed bottom-0 start-0 end-0 z-50 px-1.5 pb-[max(env(safe-area-inset-bottom),0.5rem)]"
+    >
+      <div
+        className={cn(
+          "flex items-center p-1 backdrop-blur-xl",
+          NAV_PANEL,
+        )}
+      >
         {navItems.map(({ path, icon: Icon, labelKey }) => {
           const isActive = currentPath === path;
           return (
-            <button
+            // Only the current tab carries its label; the rest are icons.
+            // The active tab widens to fit the label and the others share
+            // what is left, with layout animation so the swap reads as one
+            // motion instead of a jump.
+            <m.button
               key={path}
+              layout
+              transition={NAV_SPRING}
               onClick={() => navigate(path)}
+              aria-current={isActive ? "page" : undefined}
+              aria-label={t(labelKey)}
               className={cn(
-                "relative flex flex-col items-center justify-center flex-1 py-1 sm:py-2 min-h-[48px] rounded-xl transition-all duration-300 z-10",
-                isActive
-                  ? "text-primary-foreground"
-                  : "text-muted-foreground hover:text-foreground",
+                NAV_ITEM,
+                "flex h-12 min-w-0 items-center justify-center gap-1.5",
+                isActive ? "flex-none px-3.5" : "flex-1",
+                isActive ? NAV_ITEM_ACTIVE : NAV_ITEM_IDLE,
               )}
             >
-              {/* Active background pill */}
               {isActive && (
-                <div className="absolute inset-0 bg-primary rounded-xl -z-10 transition-all duration-300 shadow-sm" />
+                <m.span
+                  layoutId="mobile-active-pill"
+                  transition={NAV_SPRING}
+                  className={NAV_PILL}
+                />
               )}
-
-              <Icon
-                className={cn(
-                  "w-5 h-5 mb-1 transition-transform duration-300",
-                  isActive && "scale-110",
-                )}
-                strokeWidth={isActive ? 2.5 : 2}
-              />
-              <span
-                className={cn(
-                  "text-[9px] sm:text-[10px] font-medium truncate max-w-full transition-opacity duration-300",
-                  isActive ? "opacity-100" : "opacity-80",
-                )}
-              >
-                {t(labelKey)}
-              </span>
-            </button>
+              <m.span layout="position" transition={NAV_SPRING} className="relative">
+                <Icon className="h-5 w-5" />
+              </m.span>
+              {isActive && (
+                <m.span
+                  layout="position"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{ duration: 0.18, delay: 0.06, ease: "easeOut" }}
+                  aria-hidden
+                  className="relative whitespace-nowrap text-[13px] font-semibold leading-none"
+                >
+                  {t(labelKey)}
+                </m.span>
+              )}
+            </m.button>
           );
         })}
       </div>
