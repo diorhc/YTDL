@@ -249,7 +249,16 @@ pub fn safe_upload_name(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     let name: String = trimmed.chars().take(150).collect();
-    if name.is_empty() { "file".into() } else { name }
+    if name.is_empty() {
+        return "file".into();
+    }
+    // CON, NUL, COM1… are devices on Windows, even with an extension
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved { format!("_{name}") } else { name }
 }
 
 /// `dir/name`, or `dir/name (2).ext` … when taken.
@@ -976,6 +985,10 @@ mod tests {
         assert_eq!(safe_upload_name(""), "file");
         assert_eq!(safe_upload_name("..."), "file");
         assert_eq!(safe_upload_name("a+b.txt"), "a+b.txt");
+        assert_eq!(safe_upload_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_upload_name("nul"), "_nul");
+        assert_eq!(safe_upload_name("com1.mp4"), "_com1.mp4");
+        assert_eq!(safe_upload_name("console.txt"), "console.txt");
         assert_eq!(expires_at(1000, 0), None);
         assert_eq!(expires_at(1000, 2), Some(1000 + 7200));
         assert_eq!(expires_at(0, 2), None);

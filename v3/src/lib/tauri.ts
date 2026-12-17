@@ -185,9 +185,27 @@ export interface AppSettings {
   skipDownloaded: boolean;
   /** Queue downloads interrupted by quitting the app again on launch. */
   resumeOnStart: boolean;
-  subtitles: "off" | "embed";
+  /** Inside the video, or `.srt` files next to it. */
+  subtitles: "off" | "embed" | "files";
   subtitleLangs: string;
+  /** Also take the site's automatic captions. */
+  subtitleAuto: boolean;
   sponsorblock: "off" | "mark" | "remove";
+  /** Comma list of SponsorBlock categories ("" = the defaults). */
+  sponsorblockCategories: string;
+  // Formats
+  container: "mp4" | "mkv" | "webm";
+  videoCodec: "best" | "compatible" | "hdr";
+  audioFormat: "best" | "mp3" | "m4a" | "opus" | "flac" | "wav";
+  audioBitrate: number;
+  embedChapters: boolean;
+  // Network & speed
+  /** http(s)/socks proxy URL ("" = none). */
+  proxy: string;
+  /** Connect like Chrome (curl_cffi), for sites behind Cloudflare. */
+  impersonate: boolean;
+  /** DASH/HLS fragments downloaded at once. */
+  concurrentFragments: number;
   autoUpdateYtdlp: boolean;
   /** Desktop: accept links sent from a phone on the same network. */
   remoteEnabled: boolean;

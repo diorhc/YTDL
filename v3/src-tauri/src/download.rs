@@ -943,6 +943,93 @@ pub fn deno_asset_name() -> Option<&'static str> {
 /// (`best`, `2160p`/`4k`, `1440p`, `1080p`, `720p`, `480p`, `360p`, `audio`/`bestaudio`).
 /// Returns the args and whether the result is audio-only.
 pub fn resolve_format_args(format_id: Option<&str>, default_quality: &str) -> (Vec<String>, bool) {
+    resolve_format_args_with(format_id, default_quality, &FormatPrefs::default())
+}
+
+/// How the user wants video and audio files made (Settings → Downloads).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatPrefs {
+    /// `mp4` | `mkv` | `webm`
+    pub container: String,
+    /// `best` (best codec, SDR) | `compatible` (H.264/AAC) | `hdr` (best codec, HDR allowed)
+    pub video_codec: String,
+    /// `best` (keep the source format) | `mp3` | `m4a` | `opus` | `flac` | `wav`
+    pub audio_format: String,
+    /// kbit/s for lossy audio formats
+    pub audio_bitrate: u32,
+}
+
+impl Default for FormatPrefs {
+    fn default() -> Self {
+        Self {
+            container: "mp4".into(),
+            video_codec: "best".into(),
+            audio_format: "best".into(),
+            audio_bitrate: 192,
+        }
+    }
+}
+
+impl FormatPrefs {
+    /// Read from stored settings, falling back to the defaults for anything unknown.
+    pub fn from_settings(get: impl Fn(&str) -> String) -> Self {
+        let d = Self::default();
+        let pick = |key: &str, allowed: &[&str], default: &str| {
+            let v = get(key).trim().to_lowercase();
+            if allowed.contains(&v.as_str()) { v } else { default.to_string() }
+        };
+        Self {
+            container: pick("container", &["mp4", "mkv", "webm"], &d.container),
+            video_codec: pick("video_codec", &["best", "compatible", "hdr"], &d.video_codec),
+            audio_format: pick("audio_format", &["best", "mp3", "m4a", "opus", "flac", "wav"], &d.audio_format),
+            audio_bitrate: get("audio_bitrate")
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|b| (64..=320).contains(b))
+                .unwrap_or(d.audio_bitrate),
+        }
+    }
+
+    /// The file can carry a cover image (yt-dlp refuses WebM and WAV).
+    pub fn can_hold_cover(&self, audio_only: bool) -> bool {
+        if audio_only {
+            self.audio_format != "wav"
+        } else {
+            self.container != "webm"
+        }
+    }
+
+    /// yt-dlp -S: which of the formats that fit the selector wins.
+    fn format_sort(&self, audio_only: bool) -> Option<String> {
+        if audio_only {
+            return match self.audio_format.as_str() {
+                "m4a" => Some("acodec:aac".into()),
+                "opus" => Some("acodec:opus".into()),
+                _ => None,
+            };
+        }
+        // HDR before fps: at low resolutions YouTube often has SDR only at
+        // 30 fps, and an HDR 60 fps stream would win and look washed out
+        let hdr = if self.video_codec == "hdr" { "hdr:12" } else { "hdr:sdr" };
+        Some(match (self.container.as_str(), self.video_codec.as_str()) {
+            ("webm", _) => format!("res,{hdr},fps,vcodec:vp9,acodec:opus"),
+            // H.264 has no HDR, so it is only preferred for SDR
+            (_, "compatible") => format!("res,{hdr},fps,vcodec:h264,acodec:aac"),
+            _ => format!("res,{hdr},fps"),
+        })
+    }
+}
+
+/// `--remux-video` rules for the MP4 setting: `source>target`, the last is the fallback.
+const MP4_REMUX_RULES: &str = "mp4>mp4/m4v>mp4/mov>mp4/webm>mp4/mkv>mkv/mkv";
+
+/// [`resolve_format_args`] with the user's container, codec and audio choices.
+pub fn resolve_format_args_with(
+    format_id: Option<&str>,
+    default_quality: &str,
+    prefs: &FormatPrefs,
+) -> (Vec<String>, bool) {
     let raw = format_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -955,25 +1042,63 @@ pub fn resolve_format_args(format_id: Option<&str>, default_quality: &str) -> (V
         )
     };
 
-    let (selector, audio_only) = match raw.as_str() {
-        "" | "best" => ("bestvideo+bestaudio/best".to_string(), false),
-        "4k" | "2160p" | "2160" => (capped(2160), false),
-        "1440p" | "1440" => (capped(1440), false),
-        "1080p" | "1080" => (capped(1080), false),
-        "720p" | "720" => (capped(720), false),
-        "480p" | "480" => (capped(480), false),
-        "360p" | "360" => (capped(360), false),
-        "audio" | "bestaudio" => ("bestaudio/best".to_string(), true),
+    let (selector, audio_only, raw_selector) = match raw.as_str() {
+        "" | "best" => ("bestvideo+bestaudio/best".to_string(), false, false),
+        "4k" | "2160p" | "2160" => (capped(2160), false, false),
+        "1440p" | "1440" => (capped(1440), false, false),
+        "1080p" | "1080" => (capped(1080), false, false),
+        "720p" | "720" => (capped(720), false, false),
+        "480p" | "480" => (capped(480), false, false),
+        "360p" | "360" => (capped(360), false, false),
+        "audio" | "bestaudio" => ("bestaudio/best".to_string(), true, false),
         // Anything else is treated as a raw yt-dlp selector picked in the quality dialog.
-        _ => (format_id.unwrap_or("").trim().to_string(), false),
+        _ => (format_id.unwrap_or("").trim().to_string(), false, true),
     };
 
     let mut args = vec!["-f".to_string(), selector];
+    // A format picked by id is exactly what the user chose: no re-sorting.
+    if !raw_selector {
+        if let Some(sort) = prefs.format_sort(audio_only) {
+            args.push("-S".to_string());
+            args.push(sort);
+        }
+    }
     if audio_only {
         args.push("-x".to_string());
+        if prefs.audio_format != "best" {
+            args.push("--audio-format".to_string());
+            args.push(prefs.audio_format.clone());
+            if matches!(prefs.audio_format.as_str(), "mp3" | "m4a" | "opus") {
+                args.push("--audio-quality".to_string());
+                args.push(format!("{}K", prefs.audio_bitrate));
+            }
+        }
     } else {
         args.push("--merge-output-format".to_string());
-        args.push("mp4".to_string());
+        // A single-file format (no merge) is repacked into the container too,
+        // but never a stream picked by id: that may be an audio-only stream
+        let remux = match prefs.container.as_str() {
+            "mkv" => {
+                args.push("mkv".to_string());
+                Some("mkv")
+            }
+            // WebM holds only VP9/AV1 + Opus/Vorbis: anything else falls back to MKV
+            "webm" => {
+                args.push("webm/mkv".to_string());
+                None
+            }
+            _ => {
+                args.push("mp4".to_string());
+                // WebM/MOV become MP4 (the codecs fit); anything MP4 can't hold
+                // without re-encoding (OGG/Theora, FLV, ...) becomes MKV instead
+                // of failing; MP4 and MKV stay as they are
+                Some(MP4_REMUX_RULES)
+            }
+        };
+        if let (Some(target), false) = (remux, raw_selector) {
+            args.push("--remux-video".to_string());
+            args.push(target.to_string());
+        }
     }
     (args, audio_only)
 }
@@ -1068,6 +1193,10 @@ pub fn classify_download_error(message: &str) -> &'static str {
         "urlopen error",
         "ssl:",
         "connection refused",
+        "actively refused",
+        "failed to establish a new connection",
+        "unable to connect to proxy",
+        "proxy error",
         "remote end closed",
         "connection aborted",
         "temporary failure in name resolution",
@@ -1350,6 +1479,8 @@ pub async fn run_download(
     for extra in extra_args {
         args.push(extra.clone());
     }
+    // "--" ends the options: a link can never be read as a yt-dlp flag
+    args.push("--".to_string());
     args.push(url.to_string());
 
     log::info!("[run_download] Starting yt-dlp: {} {}", ytdlp, args.join(" "));
@@ -1395,9 +1526,9 @@ pub async fn run_download(
     // Read stdout for progress. The task returns the final output path once
     // stdout closes, so the last `after_move:filepath` line is never lost.
     let stdout_handle = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::BufReader;
         let activity = out_activity;
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = ProgressLines::new(BufReader::new(stdout));
         let mut output_path = String::new();
         let mut post_processing = false;
         let mut tracker = ProgressTracker::default();
@@ -1684,6 +1815,51 @@ pub async fn playlist_info_for(app: &tauri::AppHandle, url: &str) -> AppResult<P
     }
     let ytdlp = get_ytdlp_path(app);
     fetch_playlist_info(&ytdlp, url, &crate::cookies::cookie_args_for(app)).await
+}
+
+/// Output lines split on `\n` and also on `\r` (a tool that redraws its
+/// progress with `\r` would otherwise show none until the line ends).
+/// Blank pieces are skipped.
+pub struct ProgressLines<R> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> ProgressLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self { reader, buf: Vec::new() }
+    }
+
+    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let line = String::from_utf8_lossy(&self.buf).into_owned();
+                self.buf.clear();
+                return Ok(Some(line));
+            }
+            match available.iter().position(|b| *b == b'\n' || *b == b'\r') {
+                Some(pos) => {
+                    self.buf.extend_from_slice(&available[..pos]);
+                    self.reader.consume(pos + 1);
+                    let line = String::from_utf8_lossy(&self.buf).into_owned();
+                    self.buf.clear();
+                    if !line.trim().is_empty() {
+                        return Ok(Some(line));
+                    }
+                }
+                None => {
+                    let n = available.len();
+                    self.buf.extend_from_slice(available);
+                    self.reader.consume(n);
+                }
+            }
+        }
+    }
 }
 
 /// Marker + template printed by yt-dlp before the download starts:
@@ -2023,6 +2199,61 @@ fn parse_ytdlp_progress(line: &str) -> Option<(f64, String, String)> {
 #[cfg(test)]
 mod format_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_lines_split_on_carriage_returns() {
+        let data: &[u8] = b"\r   \r[#a 1MiB/9MiB(11%) CN:8]\r[#a 5MiB/9MiB(55%) CN:8]\r\nC:\\out.mp4\r\nlast";
+        let mut lines = ProgressLines::new(tokio::io::BufReader::new(data));
+        let mut got = Vec::new();
+        while let Some(l) = lines.next_line().await.unwrap() {
+            got.push(l);
+        }
+        assert_eq!(got, vec!["[#a 1MiB/9MiB(11%) CN:8]", "[#a 5MiB/9MiB(55%) CN:8]", "C:\\out.mp4", "last"]);
+    }
+
+    #[test]
+    fn dead_proxy_is_a_network_error() {
+        let m = "ERROR: [youtube] x: Unable to download API page: SocksHTTPSConnection(host='www.youtube.com', port=443): Failed to establish a new connection: [WinError 10061] No connection could be made because the target machine actively refused it";
+        assert_eq!(classify_download_error(m), "network");
+    }
+
+    #[test]
+    fn prefs_shape_format_arguments() {
+        let mkv = FormatPrefs { container: "mkv".into(), ..Default::default() };
+        let (args, _) = resolve_format_args_with(Some("1080p"), "best", &mkv);
+        assert!(args.windows(2).any(|w| w == ["--merge-output-format", "mkv"]));
+        assert!(args.windows(2).any(|w| w == ["--remux-video", "mkv"]));
+        assert!(args.windows(2).any(|w| w == ["-S", "res,hdr:sdr,fps"]));
+
+        let compat = FormatPrefs { video_codec: "compatible".into(), ..Default::default() };
+        let (args, _) = resolve_format_args_with(None, "best", &compat);
+        assert!(args.windows(2).any(|w| w == ["-S", "res,hdr:sdr,fps,vcodec:h264,acodec:aac"]));
+
+        let mp3 = FormatPrefs { audio_format: "mp3".into(), audio_bitrate: 320, ..Default::default() };
+        let (args, audio) = resolve_format_args_with(Some("audio"), "best", &mp3);
+        assert!(audio);
+        assert!(args.windows(2).any(|w| w == ["--audio-format", "mp3"]));
+        assert!(args.windows(2).any(|w| w == ["--audio-quality", "320K"]));
+
+        // A stream picked by id is not re-sorted or remuxed (it may be audio only)
+        let (args, _) = resolve_format_args_with(Some("251"), "best", &FormatPrefs::default());
+        assert!(!args.contains(&"-S".to_string()));
+        assert!(!args.contains(&"--remux-video".to_string()));
+    }
+
+    #[test]
+    fn prefs_from_settings_reject_unknown_values() {
+        let p = FormatPrefs::from_settings(|k| match k {
+            "container" => "avi".into(),
+            "audio_format" => "OPUS".into(),
+            "audio_bitrate" => "9000".into(),
+            _ => String::new(),
+        });
+        assert_eq!(p.container, "mp4");
+        assert_eq!(p.audio_format, "opus");
+        assert_eq!(p.audio_bitrate, 192);
+        assert!(!FormatPrefs { container: "webm".into(), ..Default::default() }.can_hold_cover(false));
+    }
 
     #[test]
     fn quality_keywords_map_to_capped_selectors() {

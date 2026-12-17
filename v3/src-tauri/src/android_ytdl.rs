@@ -208,6 +208,8 @@ pub async fn run_download(
     let mut args = download::base_download_args(output_template);
     args.extend(format_args.iter().cloned());
     args.extend(extra_args.iter().cloned());
+    // "--" ends the options: a link can never be read as a yt-dlp flag
+    args.push("--".to_string());
     args.push(url.to_string());
 
     // Shared, synchronous line handler (called from the plugin channel).

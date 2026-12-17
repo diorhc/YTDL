@@ -32,10 +32,44 @@ pub fn cookie_args(browser: &str, file: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// Cookie arguments from the settings database.
+/// Settings keys for how yt-dlp reaches sites.
+pub const PROXY_KEY: &str = "proxy";
+pub const IMPERSONATE_KEY: &str = "impersonate";
+
+/// A proxy URL yt-dlp accepts: http(s)/socks with a host, nothing that could
+/// be read as another flag. Returns the cleaned value.
+pub fn valid_proxy(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let parsed = url::Url::parse(v).ok()?;
+    let scheme_ok = matches!(parsed.scheme(), "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h");
+    (scheme_ok && parsed.host_str().is_some_and(|h| !h.is_empty())).then(|| v.to_string())
+}
+
+/// Proxy and browser impersonation (curl_cffi, for sites behind Cloudflare).
+pub fn network_args(proxy: &str, impersonate: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(p) = valid_proxy(proxy) {
+        args.push("--proxy".to_string());
+        args.push(p);
+    }
+    // The Android yt-dlp build has no curl_cffi
+    if impersonate && !cfg!(target_os = "android") {
+        args.push("--impersonate".to_string());
+        args.push("chrome".to_string());
+    }
+    args
+}
+
+/// Cookie, proxy and impersonation arguments from the settings database:
+/// everything a yt-dlp call needs to reach a site the way the user set up.
 pub fn cookie_args_from_db(db: &Database) -> Vec<String> {
     let get = |k: &str| db.get_setting(k).ok().flatten().unwrap_or_default();
-    cookie_args(&get(BROWSER_KEY), &get(FILE_KEY))
+    let mut args = cookie_args(&get(BROWSER_KEY), &get(FILE_KEY));
+    args.extend(network_args(&get(PROXY_KEY), get(IMPERSONATE_KEY) == "true"));
+    args
 }
 
 /// Cookie arguments for code that only has the app handle.
@@ -158,6 +192,19 @@ pub fn validate_cookies_file(path: String) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn proxy_must_be_a_proxy_url() {
+        assert_eq!(valid_proxy(" socks5://127.0.0.1:1080 ").as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(valid_proxy("http://user:pw@proxy.lan:3128").as_deref(), Some("http://user:pw@proxy.lan:3128"));
+        assert!(valid_proxy("").is_none());
+        assert!(valid_proxy("--exec calc").is_none());
+        assert!(valid_proxy("file:///etc/passwd").is_none());
+        assert!(valid_proxy("proxy.lan:3128").is_none());
+        assert_eq!(network_args("", false), Vec::<String>::new());
+        assert_eq!(network_args("http://p:1", false), vec!["--proxy", "http://p:1"]);
+    }
+
     use super::*;
 
     #[test]

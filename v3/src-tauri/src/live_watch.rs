@@ -24,6 +24,7 @@ pub fn live_chat_args(output_template: &str, url: &str) -> Vec<String> {
         "live_chat",
         "-o",
         output_template,
+        "--",
         url,
     ]
     .iter()
@@ -123,6 +124,7 @@ async fn probe(app: &AppHandle, live_url: &str) -> Option<(String, String)> {
     cmd.args(crate::cookies::cookie_args_for(app))
         .args(["--skip-download", "--no-warnings", "--no-playlist", "--print"])
         .arg("%(live_status)s|%(webpage_url)s|%(title)s")
+        .arg("--")
         .arg(live_url)
         .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output())

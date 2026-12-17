@@ -1,7 +1,11 @@
-"""Make the updater signing key usable by "tauri build" in CI.
+"""Run "tauri build" (or any command) with a usable updater signing key.
+
+    python prepare_signing_key.py -- npm run tauri:build -- --config ...
 
 Reads TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD from the
-environment and appends the values the build should use to $GITHUB_ENV.
+environment and runs the command with the values the build should use. The key
+and password are passed only to that child process: they are never printed and
+never written to $GITHUB_ENV, so later steps and the job log can't see them.
 
 Why: minisign >=0.7.4,<=0.8.0 (used by Tauri CLI 2.x up to at least 2.10)
 stores a key created with an empty password unencrypted but marks it as
@@ -20,6 +24,8 @@ import base64
 import hashlib
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 
 
@@ -68,42 +74,50 @@ def encrypt(key_b64: str, password: bytes) -> str:
     return base64.b64encode(text.encode()).decode()
 
 
-def main() -> int:
+def signing_env() -> "dict[str, str] | None":
+    """Environment for the build, or None (after printing why) if the key is unusable."""
     key = os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip()
-    password = os.environ.get("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
     if not key:
         print("::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing. Add the private "
               "key that matches plugins.updater.pubkey in tauri.conf.json.")
-        return 1
+        return None
     try:
         unencrypted = stored_unencrypted(key)
-    except Exception as e:  # not base64 / not a minisign key
-        print(f"::error::TAURI_SIGNING_PRIVATE_KEY is not a Tauri signing key ({e}).")
-        return 1
+    except Exception:  # not base64 / not a minisign key
+        print("::error::TAURI_SIGNING_PRIVATE_KEY is not a Tauri signing key.")
+        return None
 
+    env = dict(os.environ)
     if unencrypted:
-        password = secrets.token_hex(24)
-        key = encrypt(key, password.encode())
+        one_time = secrets.token_hex(24)
+        env["TAURI_SIGNING_PRIVATE_KEY"] = encrypt(key, one_time.encode())
+        env["TAURI_SIGNING_PRIVATE_KEY_PASSWORD"] = one_time
         print("Key was saved without a password (minisign empty-password bug); "
-              "re-encrypted with a one-time password for this job.")
-    elif not password:
+              "re-encrypted with a one-time password for this build.")
+    elif not env.get("TAURI_SIGNING_PRIVATE_KEY_PASSWORD"):
         print("::error::The signing key is password-protected: add the secret "
               "TAURI_SIGNING_PRIVATE_KEY_PASSWORD.")
-        return 1
+        return None
     else:
         print("Key is password-protected; using TAURI_SIGNING_PRIVATE_KEY_PASSWORD.")
+    return env
 
-    print(f"::add-mask::{password}")
-    print(f"::add-mask::{key}")
-    out = os.environ.get("GITHUB_ENV")
-    if not out:
-        print("GITHUB_ENV is not set; nothing written.", file=sys.stderr)
-        return 0
-    with open(out, "a", encoding="utf-8") as f:
-        f.write(f"TAURI_SIGNING_PRIVATE_KEY={key}\n")
-        f.write(f"TAURI_SIGNING_PRIVATE_KEY_PASSWORD={password}\n")
-    return 0
+
+def main(argv: "list[str]") -> int:
+    command = argv[1:]
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        print("usage: prepare_signing_key.py -- <build command...>", file=sys.stderr)
+        return 2
+    env = signing_env()
+    if env is None:
+        return 1
+    sys.stdout.flush()
+    # npm is npm.cmd on Windows: resolve it so no shell is needed
+    executable = shutil.which(command[0]) or command[0]
+    return subprocess.call([executable, *command[1:]], env=env)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))

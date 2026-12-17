@@ -355,6 +355,70 @@ export function SettingsPage() {
                   </div>
                 </SettingItem>
 
+                {/* Container, codec, audio format */}
+                <SettingItem
+                  title={t("settings.container")}
+                  description={t("settings.containerDesc")}
+                >
+                  <ChoiceGroup
+                    value={settings.container}
+                    onChange={(v) => saveSetting("container", v)}
+                    options={[
+                      { value: "mp4", label: "MP4" },
+                      { value: "mkv", label: "MKV" },
+                      { value: "webm", label: "WebM" },
+                    ]}
+                  />
+                </SettingItem>
+
+                <SettingItem
+                  title={t("settings.videoCodec")}
+                  description={t("settings.videoCodecDesc")}
+                >
+                  <ChoiceGroup
+                    value={settings.videoCodec}
+                    onChange={(v) => saveSetting("video_codec", v)}
+                    options={[
+                      { value: "best", label: t("settings.codecBest") },
+                      {
+                        value: "compatible",
+                        label: t("settings.codecCompatible"),
+                      },
+                      { value: "hdr", label: "HDR" },
+                    ]}
+                  />
+                </SettingItem>
+
+                <SettingItem
+                  title={t("settings.audioFormat")}
+                  description={t("settings.audioFormatDesc")}
+                >
+                  <div className="flex flex-col items-end gap-2">
+                    <ChoiceGroup
+                      value={settings.audioFormat}
+                      onChange={(v) => saveSetting("audio_format", v)}
+                      options={[
+                        { value: "best", label: t("settings.audioOriginal") },
+                        { value: "mp3", label: "MP3" },
+                        { value: "m4a", label: "M4A" },
+                        { value: "opus", label: "Opus" },
+                        { value: "flac", label: "FLAC" },
+                        { value: "wav", label: "WAV" },
+                      ]}
+                    />
+                    {["mp3", "m4a", "opus"].includes(settings.audioFormat) && (
+                      <ChoiceGroup
+                        value={String(settings.audioBitrate)}
+                        onChange={(v) => saveSetting("audio_bitrate", v)}
+                        options={["128", "192", "256", "320"].map((b) => ({
+                          value: b,
+                          label: `${b} kbps`,
+                        }))}
+                      />
+                    )}
+                  </div>
+                </SettingItem>
+
                 {/* Concurrent downloads & speed limit — desktop only (Termux manages its own) */}
                 {platform !== "android" && (
                   <>
@@ -413,8 +477,55 @@ export function SettingsPage() {
                         ))}
                       </div>
                     </SettingItem>
+
+                    <SettingItem
+                      title={t("settings.fragments")}
+                      description={t("settings.fragmentsDesc")}
+                    >
+                      <ChoiceGroup
+                        value={String(settings.concurrentFragments)}
+                        onChange={(v) => saveSetting("concurrent_fragments", v)}
+                        options={["1", "4", "8", "16"].map((n) => ({
+                          value: n,
+                          label: n,
+                        }))}
+                      />
+                    </SettingItem>
+
+                    <SettingItem
+                      title={t("settings.impersonate")}
+                      description={t("settings.impersonateDesc")}
+                    >
+                      <Switch
+                        checked={settings.impersonate}
+                        onCheckedChange={(checked) =>
+                          saveSetting("impersonate", String(checked))
+                        }
+                      />
+                    </SettingItem>
                   </>
                 )}
+
+                <SettingItem
+                  title={t("settings.proxy")}
+                  description={t("settings.proxyDesc")}
+                >
+                  <Input
+                    key={settings.proxy}
+                    defaultValue={settings.proxy}
+                    placeholder="socks5://127.0.0.1:1080"
+                    aria-label={t("settings.proxy")}
+                    onBlur={(e) => {
+                      const v = e.target.value.trim();
+                      if (v && !isProxyUrl(v)) {
+                        toast.error(t("settings.proxyInvalid"));
+                        return;
+                      }
+                      if (v !== settings.proxy) saveSetting("proxy", v);
+                    }}
+                    className="h-9 w-full md:w-64 rounded-full bg-background/50 text-xs"
+                  />
+                </SettingItem>
 
                 {/* Auto start */}
                 <SettingItem
@@ -451,6 +562,19 @@ export function SettingsPage() {
                     checked={settings.embedMetadata}
                     onCheckedChange={(checked) =>
                       saveSetting("embed_metadata", String(checked))
+                    }
+                  />
+                </SettingItem>
+
+                {/* Chapters */}
+                <SettingItem
+                  title={t("settings.embedChapters")}
+                  description={t("settings.embedChaptersDesc")}
+                >
+                  <Switch
+                    checked={settings.embedChapters}
+                    onCheckedChange={(checked) =>
+                      saveSetting("embed_chapters", String(checked))
                     }
                   />
                 </SettingItem>
@@ -521,9 +645,21 @@ export function SettingsPage() {
                       options={[
                         { value: "off", label: t("settings.off") },
                         { value: "embed", label: t("settings.subtitlesEmbed") },
+                        { value: "files", label: t("settings.subtitlesFiles") },
                       ]}
                     />
-                    {settings.subtitles === "embed" && (
+                    {settings.subtitles !== "off" && (
+                      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        {t("settings.subtitleAuto")}
+                        <Switch
+                          checked={settings.subtitleAuto}
+                          onCheckedChange={(checked) =>
+                            saveSetting("subtitle_auto", String(checked))
+                          }
+                        />
+                      </label>
+                    )}
+                    {settings.subtitles !== "off" && (
                       <Input
                         defaultValue={settings.subtitleLangs}
                         placeholder="en.*,ru.*"
@@ -542,15 +678,24 @@ export function SettingsPage() {
                   title={t("settings.sponsorblock")}
                   description={t("settings.sponsorblockDesc")}
                 >
-                  <ChoiceGroup
-                    value={settings.sponsorblock}
-                    onChange={(v) => saveSetting("sponsorblock", v)}
-                    options={[
-                      { value: "off", label: t("settings.off") },
-                      { value: "mark", label: t("settings.sponsorMark") },
-                      { value: "remove", label: t("settings.sponsorRemove") },
-                    ]}
-                  />
+                  <div className="flex flex-col items-end gap-2">
+                    <ChoiceGroup
+                      value={settings.sponsorblock}
+                      onChange={(v) => saveSetting("sponsorblock", v)}
+                      options={[
+                        { value: "off", label: t("settings.off") },
+                        { value: "mark", label: t("settings.sponsorMark") },
+                        { value: "remove", label: t("settings.sponsorRemove") },
+                      ]}
+                    />
+                    {settings.sponsorblock !== "off" && (
+                      <SponsorCategories
+                        mode={settings.sponsorblock}
+                        value={settings.sponsorblockCategories}
+                        onChange={(v) => saveSetting("sponsorblock_categories", v)}
+                      />
+                    )}
+                  </div>
                 </SettingItem>
               </div>
             </div>
@@ -815,6 +960,75 @@ function ChoiceGroup<T extends string>({
           onClick={() => onChange(o.value)}
         >
           {o.label}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/** Same rule as the backend: http(s)/socks URL with a host. */
+function isProxyUrl(value: string): boolean {
+  try {
+    const u = new URL(value);
+    return (
+      ["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"].includes(
+        u.protocol,
+      ) && u.hostname !== ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+const SPONSOR_CATEGORIES = [
+  "sponsor",
+  "selfpromo",
+  "interaction",
+  "intro",
+  "outro",
+  "preview",
+  "hook",
+  "filler",
+  "music_offtopic",
+] as const;
+/** What the backend uses for "cut out" when nothing is picked ("mark" takes all). */
+const SPONSOR_REMOVE_DEFAULT = ["sponsor", "selfpromo", "interaction"];
+
+/** Toggle chips for the SponsorBlock categories. */
+function SponsorCategories({
+  mode,
+  value,
+  onChange,
+}: {
+  mode: "off" | "mark" | "remove";
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  const picked = value
+    ? value.split(",").filter(Boolean)
+    : mode === "mark"
+      ? [...SPONSOR_CATEGORIES]
+      : [...SPONSOR_REMOVE_DEFAULT];
+  const toggle = (c: string) => {
+    const next = picked.includes(c)
+      ? picked.filter((x) => x !== c)
+      : [...picked, c];
+    // Keep at least one: an empty list would mean "the defaults" again
+    if (next.length) onChange(next.join(","));
+  };
+  return (
+    <div className="flex flex-wrap gap-1.5 md:justify-end">
+      {SPONSOR_CATEGORIES.map((c) => (
+        <Button
+          key={c}
+          variant={picked.includes(c) ? "default" : "outline"}
+          size="sm"
+          aria-pressed={picked.includes(c)}
+          className={`rounded-full h-7 text-xs shadow-sm ${picked.includes(c) ? "" : "bg-background/50"}`}
+          onClick={() => toggle(c)}
+        >
+          {t(`settings.sponsorCat.${c}`)}
         </Button>
       ))}
     </div>

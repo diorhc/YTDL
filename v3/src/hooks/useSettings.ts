@@ -49,9 +49,29 @@ export function useSettings() {
         playlistFolders: raw.playlist_folders !== "false",
         skipDownloaded: raw.skip_downloaded !== "false",
         resumeOnStart: raw.resume_on_start !== "false",
-        subtitles: (raw.subtitles === "embed" ? "embed" : "off") as
-          "off" | "embed",
+        subtitles: (["embed", "files"].includes(raw.subtitles)
+          ? raw.subtitles
+          : "off") as "off" | "embed" | "files",
         subtitleLangs: raw.subtitle_langs || "",
+        subtitleAuto: raw.subtitle_auto !== "false",
+        sponsorblockCategories: raw.sponsorblock_categories || "",
+        container: (["mkv", "webm"].includes(raw.container)
+          ? raw.container
+          : "mp4") as "mp4" | "mkv" | "webm",
+        videoCodec: (["compatible", "hdr"].includes(raw.video_codec)
+          ? raw.video_codec
+          : "best") as "best" | "compatible" | "hdr",
+        audioFormat: (["mp3", "m4a", "opus", "flac", "wav"].includes(
+          raw.audio_format,
+        )
+          ? raw.audio_format
+          : "best") as "best" | "mp3" | "m4a" | "opus" | "flac" | "wav",
+        audioBitrate: parseInt(raw.audio_bitrate || "192", 10) || 192,
+        embedChapters: raw.embed_chapters !== "false",
+        proxy: raw.proxy || "",
+        impersonate: raw.impersonate === "true",
+        concurrentFragments:
+          parseInt(raw.concurrent_fragments || "8", 10) || 8,
         autoUpdateYtdlp: raw.auto_update_ytdlp !== "false",
         remoteEnabled: raw.remote_enabled === "true",
         sponsorblock: (["mark", "remove"].includes(raw.sponsorblock)
@@ -107,7 +127,17 @@ export function useSettings() {
           resume_on_start: "resumeOnStart",
           subtitles: "subtitles",
           subtitle_langs: "subtitleLangs",
+          subtitle_auto: "subtitleAuto",
           sponsorblock: "sponsorblock",
+          sponsorblock_categories: "sponsorblockCategories",
+          container: "container",
+          video_codec: "videoCodec",
+          audio_format: "audioFormat",
+          audio_bitrate: "audioBitrate",
+          embed_chapters: "embedChapters",
+          proxy: "proxy",
+          impersonate: "impersonate",
+          concurrent_fragments: "concurrentFragments",
           auto_update_ytdlp: "autoUpdateYtdlp",
           remote_enabled: "remoteEnabled",
         };
@@ -118,6 +148,8 @@ export function useSettings() {
             "maxConcurrentDownloads",
             "speedLimit",
             "rssCheckInterval",
+            "audioBitrate",
+            "concurrentFragments",
           ]);
           const booleanTrueKeys = new Set([
             "autoStartDownloads",
@@ -129,12 +161,15 @@ export function useSettings() {
             "skipDownloaded",
             "resumeOnStart",
             "autoUpdateYtdlp",
+            "subtitleAuto",
+            "embedChapters",
           ]);
           const booleanFalseKeys = new Set([
             "closeToTray",
             "autoLaunch",
             "rssAutoDownload",
             "remoteEnabled",
+            "impersonate",
           ]);
 
           let typed: string | number | boolean = value;

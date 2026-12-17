@@ -58,3 +58,10 @@ storybook-static/
 
 # Copied from node_modules by scripts/copy-bergamot.mjs
 public/bergamot/
+
+# TypeScript build caches / generated declarations
+*.tsbuildinfo
+vite.config.d.ts
+
+# Debug dumps
+video.json

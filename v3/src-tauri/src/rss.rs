@@ -206,6 +206,7 @@ async fn run_ytdlp_json(
                 "--ignore-errors",
                 "--playlist-end",
                 playlist_end,
+                "--",
                 target_url,
             ])
             .output()

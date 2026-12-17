@@ -526,12 +526,33 @@ impl Database {
 
     // --- Settings ---
 
-    pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
+    fn raw_setting(&self, key: &str) -> AppResult<Option<String>> {
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM settings WHERE key = ?1")?;
         let result = stmt.query_row(params![key], |row| row.get(0)).ok();
         Ok(result)
+    }
+
+    fn save_raw_setting(&self, key: &str, value: &str) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// A setting. Secrets (see `secrets`) come from the system password
+    /// store; the table is only the fallback where there is no store.
+    pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
+        if crate::secrets::is_secret(key) {
+            if let Ok(Some(v)) = crate::secrets::get(key) {
+                if !v.is_empty() {
+                    return Ok(Some(v));
+                }
+            }
+        }
+        self.raw_setting(key)
     }
 
     pub fn get_all_settings(&self) -> AppResult<serde_json::Value> {
@@ -544,14 +565,39 @@ impl Database {
             let (key, value) = row?;
             map.insert(key, serde_json::Value::String(value));
         }
+        for key in crate::secrets::SECRET_SETTINGS {
+            let value = self.get_setting(key)?.unwrap_or_default();
+            map.insert((*key).to_string(), serde_json::Value::String(value));
+        }
         Ok(serde_json::Value::Object(map))
     }
 
     pub fn save_setting(&self, key: &str, value: &str) -> AppResult<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )?;
+        if crate::secrets::is_secret(key) {
+            match crate::secrets::set(key, value.trim()) {
+                // In the store: keep the table row, but empty
+                Ok(()) => return self.save_raw_setting(key, ""),
+                Err(e) => log::warn!("[secrets] system password store unavailable ({e}); keeping {key} in the database"),
+            }
+        }
+        self.save_raw_setting(key, value)
+    }
+
+    /// Moves secrets saved by older versions from the table into the system
+    /// password store. The table copy is cleared only once the store returns
+    /// the same value.
+    pub fn migrate_secrets(&self) -> AppResult<()> {
+        for key in crate::secrets::SECRET_SETTINGS {
+            let Some(old) = self.raw_setting(key)?.filter(|v| !v.trim().is_empty()) else {
+                continue;
+            };
+            let moved = crate::secrets::set(key, old.trim()).is_ok()
+                && crate::secrets::get(key).ok().flatten().as_deref() == Some(old.trim());
+            if moved {
+                self.save_raw_setting(key, "")?;
+                log::info!("[secrets] moved {key} to the system password store");
+            }
+        }
         Ok(())
     }
 
@@ -1057,6 +1103,58 @@ impl Database {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    fn temp_db(tag: &str) -> (Database, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("ytdl-{tag}-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path).unwrap();
+        db.migrate().unwrap();
+        (db, path)
+    }
+
+    #[test]
+    fn api_key_goes_to_the_password_store_not_the_file() {
+        crate::secrets::backend::available(true);
+        let (db, path) = temp_db("secret");
+        db.save_setting("openai_api_key", " sk-test-123 ").unwrap();
+        assert_eq!(db.raw_setting("openai_api_key").unwrap().as_deref(), Some(""));
+        assert_eq!(db.get_setting("openai_api_key").unwrap().as_deref(), Some("sk-test-123"));
+        assert_eq!(db.get_all_settings().unwrap()["openai_api_key"], "sk-test-123");
+        // Clearing the field removes it from the store
+        db.save_setting("openai_api_key", "").unwrap();
+        assert_eq!(crate::secrets::get("openai_api_key").unwrap(), None);
+        // Other settings are untouched
+        db.save_setting("theme", "dark").unwrap();
+        assert_eq!(db.raw_setting("theme").unwrap().as_deref(), Some("dark"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_key_in_the_file_is_moved_on_start() {
+        crate::secrets::backend::available(true);
+        let (db, path) = temp_db("move");
+        db.save_raw_setting("openai_api_key", "sk-old").unwrap();
+        db.migrate_secrets().unwrap();
+        assert_eq!(db.raw_setting("openai_api_key").unwrap().as_deref(), Some(""));
+        assert_eq!(crate::secrets::get("openai_api_key").unwrap().as_deref(), Some("sk-old"));
+        assert_eq!(db.get_setting("openai_api_key").unwrap().as_deref(), Some("sk-old"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn without_a_store_the_key_stays_in_the_file() {
+        crate::secrets::backend::available(false);
+        let (db, path) = temp_db("nostore");
+        db.save_setting("openai_api_key", "sk-local").unwrap();
+        assert_eq!(db.raw_setting("openai_api_key").unwrap().as_deref(), Some("sk-local"));
+        assert_eq!(db.get_setting("openai_api_key").unwrap().as_deref(), Some("sk-local"));
+        db.migrate_secrets().unwrap();
+        assert_eq!(db.raw_setting("openai_api_key").unwrap().as_deref(), Some("sk-local"));
+        crate::secrets::backend::available(true);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn fresh_db_migrates_and_round_trips_options() {

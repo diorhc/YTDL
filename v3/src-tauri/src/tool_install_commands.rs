@@ -463,33 +463,21 @@ pub async fn install_ytdlp(app: AppHandle) -> Result<(), String> {
     let checksums_url = url.rsplit_once('/').map(|(base, _)| format!("{}/SHA2-256SUMS", base))
         .unwrap_or_else(|| "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS".to_string());
 
-    match dl_client.get(&checksums_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(sums_text) = resp.text().await {
-                use sha2::Digest;
-                let computed = format!("{:x}", sha2::Sha256::digest(&bytes));
-                let expected = sums_text.lines()
-                    .find(|line| line.ends_with(binary_basename))
-                    .and_then(|line| line.split_whitespace().next())
-                    .map(|h| h.to_lowercase());
-
-                if let Some(expected_hash) = expected {
-                    if computed != expected_hash {
-                        return Err(format!(
-                            "SHA-256 checksum mismatch for {}!\nExpected: {}\nGot:      {}\nThe download may be corrupted or tampered with.",
-                            binary_basename, expected_hash, computed
-                        ));
-                    }
-                    log::info!("SHA-256 checksum verified for {}", binary_basename);
-                } else {
-                    log::warn!("Could not find checksum for '{}' in SHA2-256SUMS — skipping verification", binary_basename);
-                }
-            }
-        }
-        _ => {
-            log::warn!("Could not fetch SHA2-256SUMS for checksum verification — skipping");
-        }
-    }
+    // Fail closed: an unverified binary is never installed (it gets executed).
+    let sums_text = dl_client
+        .get(&checksums_url)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())
+        .ok_or_else(|| "Could not download the yt-dlp checksum list (SHA2-256SUMS). Please try again later.".to_string())?
+        .text()
+        .await
+        .map_err(|e| format!("Could not read the yt-dlp checksum list: {}", e))?;
+    let expected = expected_sha256(&sums_text, binary_basename)
+        .ok_or_else(|| format!("'{}' is not listed in SHA2-256SUMS; refusing to install it.", binary_basename))?;
+    verify_sha256(&bytes, &expected, binary_basename)?;
+    log::info!("SHA-256 checksum verified for {}", binary_basename);
 
     let dest = bin_dir.join(filename);
     std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to save {}: {}. Check if the directory is writable.", dest.display(), e))?;
@@ -753,6 +741,21 @@ pub async fn install_ffmpeg(app: AppHandle) -> Result<(), String> {
             return Err(format!("Download failed with status: {}. Please try again later.", response.status()));
         }
         let bytes = response.bytes().await.map_err(|e| format!("Failed to read download: {}", e))?;
+
+        // gyan.dev publishes "<file>.sha256" next to every build
+        let sums = dl_client
+            .get(format!("{}.sha256", url))
+            .send()
+            .await
+            .ok()
+            .filter(|r| r.status().is_success())
+            .ok_or_else(|| "Could not download the FFmpeg checksum. Please try again later.".to_string())?
+            .text()
+            .await
+            .map_err(|e| format!("Could not read the FFmpeg checksum: {}", e))?;
+        let expected = download::parse_sha256_file(&sums)
+            .ok_or_else(|| "The FFmpeg checksum file has an unexpected format".to_string())?;
+        verify_sha256(&bytes, &expected, "ffmpeg-release-essentials.zip")?;
 
         let _ = app.emit("install-progress", serde_json::json!({
             "tool": "ffmpeg",
@@ -1328,5 +1331,57 @@ pub async fn install_deno(app: AppHandle) -> Result<String, String> {
         progress("completed", 100);
         log::info!("[install_deno] Installed {} at {}", version, dest.display());
         Ok(version)
+    }
+}
+
+/// SHA-256 of `name` in a `sha256sum`-style list ("<hash>  <name>" per line).
+pub(crate) fn expected_sha256(list: &str, name: &str) -> Option<String> {
+    list.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_lowercase())
+    })
+}
+
+/// Error unless `bytes` hash to `expected` (hex SHA-256).
+pub(crate) fn verify_sha256(bytes: &[u8], expected: &str, what: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let computed = format!("{:x}", sha2::Sha256::digest(bytes));
+    if computed.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 checksum mismatch for {}!\nExpected: {}\nGot:      {}\nThe download may be corrupted or tampered with.",
+            what, expected, computed
+        ))
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::{expected_sha256, verify_sha256};
+
+    const LIST: &str = "72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d  yt-dlp\n\
+ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5  yt-dlp.exe\n\
+4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417 *yt-dlp_macos\n";
+
+    #[test]
+    fn finds_the_exact_file_name() {
+        assert_eq!(expected_sha256(LIST, "yt-dlp").as_deref(),
+                   Some("72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d"));
+        assert!(expected_sha256(LIST, "yt-dlp.exe").unwrap().starts_with("ac8a"));
+        assert!(expected_sha256(LIST, "yt-dlp_macos").unwrap().starts_with("4cc8"));
+        assert_eq!(expected_sha256(LIST, "dlp"), None);
+        assert_eq!(expected_sha256("nothex  yt-dlp", "yt-dlp"), None);
+    }
+
+    #[test]
+    fn verifies_bytes() {
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert!(verify_sha256(b"", empty, "x").is_ok());
+        assert!(verify_sha256(b"", &empty.to_uppercase(), "x").is_ok());
+        assert!(verify_sha256(b"a", empty, "x").is_err());
     }
 }

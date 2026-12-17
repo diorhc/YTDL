@@ -5,7 +5,8 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "src-tauri/**", "node_modules/**"],
+    // public/bergamot is copied from node_modules (scripts/copy-bergamot.mjs)
+    ignores: ["dist/**", "src-tauri/**", "node_modules/**", "public/bergamot/**"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
@@ -32,7 +33,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["scripts/**/*.js"],
+    files: ["scripts/**/*.{js,mjs}"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",

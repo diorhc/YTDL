@@ -44,7 +44,7 @@ type UpdateState =
 
 export function AboutPage() {
   const { t } = useTranslation();
-  const [version, setVersion] = useState("3.2.0");
+  const [version, setVersion] = useState("3.3.0");
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateVersion, setUpdateVersion] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState(0);

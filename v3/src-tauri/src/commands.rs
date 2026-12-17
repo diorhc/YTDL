@@ -677,6 +677,10 @@ struct DownloadSettings {
     file_layout: String,
     /// Subtitle args (only applied to video downloads)
     subtitle_args: Vec<String>,
+    /// Container, codec and audio choices
+    format_prefs: download::FormatPrefs,
+    /// Add `--embed-chapters` (not for a trimmed clip: the times would be wrong)
+    embed_chapters: bool,
 }
 
 fn read_max_concurrent(db: &Arc<Mutex<Database>>) -> usize {
@@ -691,19 +695,31 @@ fn read_max_concurrent(db: &Arc<Mutex<Database>>) -> usize {
 fn read_download_settings(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<DownloadSettings, String> {
     let db_lock = db.lock().map_err(|e| e.to_string())?;
     let get = |key: &str| db_lock.get_setting(key).ok().flatten().unwrap_or_default();
+    Ok(download_settings_from(&get, || default_download_dir(app)))
+}
 
+/// [`DownloadSettings`] from stored settings (`get` returns "" for a missing key).
+/// No app or database needed, so tests can run the real thing.
+fn download_settings_from(
+    get: &dyn Fn(&str) -> String,
+    default_dir: impl FnOnce() -> String,
+) -> DownloadSettings {
     let download_dir = {
         let v = get("download_path");
-        if v.trim().is_empty() { default_download_dir(app) } else { v }
+        if v.trim().is_empty() { default_dir() } else { v }
     };
 
-    let flags = get("ytdlp_flags");
-    let mut extra_args: Vec<String> = if flags.trim().is_empty() {
-        vec![]
-    } else {
-        let raw: Vec<String> = flags.split_whitespace().map(String::from).collect();
-        sanitize_ytdlp_flags(&raw)
-    };
+    // Speed. Comes first, so the user's own flags (added last) can override it.
+    let mut extra_args: Vec<String> = Vec::new();
+    let fragments = get("concurrent_fragments")
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=32).contains(n))
+        .unwrap_or(DEFAULT_CONCURRENT_FRAGMENTS);
+    // DASH/HLS fragments downloaded side by side
+    extra_args.push("--concurrent-fragments".to_string());
+    extra_args.push(fragments.to_string());
 
     if get("embed_thumbnail") != "false" {
         extra_args.push("--embed-thumbnail".to_string());
@@ -711,7 +727,14 @@ fn read_download_settings(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<
     if get("embed_metadata") != "false" {
         extra_args.push("--embed-metadata".to_string());
     }
-    extra_args.extend(crate::cookies::cookie_args_from_db(&db_lock));
+    extra_args.extend(crate::cookies::cookie_args(
+        &get(crate::cookies::BROWSER_KEY),
+        &get(crate::cookies::FILE_KEY),
+    ));
+    extra_args.extend(crate::cookies::network_args(
+        &get(crate::cookies::PROXY_KEY),
+        get(crate::cookies::IMPERSONATE_KEY) == "true",
+    ));
     // speed_limit is stored in MB/s, 0 = unlimited
     if let Ok(limit) = get("speed_limit").trim().parse::<u32>() {
         if limit > 0 {
@@ -726,49 +749,133 @@ fn read_download_settings(app: &AppHandle, db: &Arc<Mutex<Database>>) -> Result<
     };
 
     // SponsorBlock: "mark" adds chapters, "remove" cuts sponsor segments.
+    let categories = sponsorblock_categories(&get("sponsorblock_categories"));
     match get("sponsorblock").as_str() {
         "mark" => {
             extra_args.push("--sponsorblock-mark".to_string());
-            extra_args.push("all".to_string());
+            extra_args.push(categories.unwrap_or_else(|| "all".to_string()));
         }
         "remove" => {
             extra_args.push("--sponsorblock-remove".to_string());
-            extra_args.push("sponsor,selfpromo,interaction".to_string());
+            extra_args.push(categories.unwrap_or_else(|| SPONSORBLOCK_REMOVE_DEFAULT.to_string()));
         }
         _ => {}
     }
 
-    let subtitle_args = if get("subtitles") == "embed" {
-        let langs = {
-            let l = get("subtitle_langs");
-            // allow only language-code characters
-            let l: String = l.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | '.' | '*')).collect();
-            if l.is_empty() { "en.*,ru.*".to_string() } else { l }
-        };
-        vec![
-            "--write-subs".to_string(),
-            "--write-auto-subs".to_string(),
-            "--sub-langs".to_string(),
-            langs,
-            "--embed-subs".to_string(),
-        ]
-    } else {
-        Vec::new()
-    };
+    let subtitle_args = subtitle_args(&get("subtitles"), &get("subtitle_langs"), get("subtitle_auto") != "false");
+
+    // The user's own flags last: on the yt-dlp command line the last one wins.
+    let flags = get("ytdlp_flags");
+    if !flags.trim().is_empty() {
+        let raw: Vec<String> = flags.split_whitespace().map(String::from).collect();
+        extra_args.extend(sanitize_ytdlp_flags(&raw));
+    }
 
     let file_layout = match get("file_layout").as_str() {
         "channel" => "channel".to_string(),
         _ => "flat".to_string(),
     };
 
-    Ok(DownloadSettings {
+    DownloadSettings {
         download_dir,
         extra_args,
         default_quality,
         notifications: get("notifications") != "false",
         file_layout,
         subtitle_args,
-    })
+        format_prefs: download::FormatPrefs::from_settings(get),
+        embed_chapters: get("embed_chapters") != "false",
+    }
+}
+
+/// yt-dlp format and extra arguments for one download: the settings plus the
+/// choices stored with the row. Returns `(format_args, extra_args, audio_only)`.
+fn job_args(
+    settings: &DownloadSettings,
+    format_id: Option<&str>,
+    opts: &download::DownloadOptions,
+) -> (Vec<String>, Vec<String>, bool) {
+    let (format_args, audio_only) =
+        download::resolve_format_args_with(format_id, &settings.default_quality, &settings.format_prefs);
+    let mut extra_args = settings.extra_args.clone();
+    if !download::can_embed_thumbnail(format_id, &settings.default_quality)
+        || !settings.format_prefs.can_hold_cover(audio_only)
+    {
+        extra_args.retain(|a| a != "--embed-thumbnail");
+    }
+    // yt-dlp does not cut subtitles for a clip: they would run out of sync
+    if !audio_only && opts.section.is_none() {
+        extra_args.extend(settings.subtitle_args.iter().cloned());
+    }
+    extra_args.extend(opts.live_args());
+    if let Some(section) = opts.section.as_deref() {
+        extra_args.push("--download-sections".to_string());
+        extra_args.push(format!("*{}", section));
+        // Cut exactly at the requested times instead of the nearest keyframe.
+        extra_args.push("--force-keyframes-at-cuts".to_string());
+    }
+    // Chapter times are for the whole video, so a clip gets none. Explicit,
+    // because --embed-metadata adds chapters too when nothing is said.
+    extra_args.push(if settings.embed_chapters && opts.section.is_none() {
+        "--embed-chapters".to_string()
+    } else {
+        "--no-embed-chapters".to_string()
+    });
+    (format_args, extra_args, audio_only)
+}
+
+/// Parallel DASH/HLS fragments when the user has not chosen (yt-dlp's own default is 1).
+const DEFAULT_CONCURRENT_FRAGMENTS: u32 = 8;
+
+/// What "cut out" removes when no categories are picked.
+const SPONSORBLOCK_REMOVE_DEFAULT: &str = "sponsor,selfpromo,interaction";
+
+/// SponsorBlock categories yt-dlp knows.
+const SPONSORBLOCK_CATEGORIES: &[&str] = &[
+    "sponsor", "intro", "outro", "selfpromo", "preview", "filler", "interaction", "music_offtopic", "hook",
+];
+
+/// The stored comma list, keeping only known categories. `None` when empty.
+fn sponsorblock_categories(raw: &str) -> Option<String> {
+    let picked: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|c| SPONSORBLOCK_CATEGORIES.contains(c))
+        .collect();
+    (!picked.is_empty()).then(|| picked.join(","))
+}
+
+/// Subtitle arguments: `embed` puts them inside the video, `files` saves
+/// `.srt` files next to it. `auto` also takes the site's automatic captions.
+fn subtitle_args(mode: &str, langs: &str, auto: bool) -> Vec<String> {
+    if !matches!(mode, "embed" | "files") {
+        return Vec::new();
+    }
+    // allow only language-code characters
+    let langs: String = langs
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | '.' | '*'))
+        .collect();
+    let langs = if langs.is_empty() { "en.*,ru.*".to_string() } else { langs };
+    // A subtitle that fails to download (rate limit, dropped connection) is
+    // only a warning then, not a failed download; a failed video still exits 1
+    let mut args = vec!["--ignore-errors".to_string(), "--write-subs".to_string()];
+    if auto {
+        args.push("--write-auto-subs".to_string());
+    }
+    args.push("--sub-langs".to_string());
+    args.push(langs);
+    if mode == "embed" {
+        args.push("--embed-subs".to_string());
+        // Without this yt-dlp keeps the .vtt files next to the video
+        // (because of --write-subs, needed for the subtitles people wrote)
+        args.push("--compat-options".to_string());
+        args.push("no-keep-subs".to_string());
+    } else {
+        args.push("--convert-subs".to_string());
+        args.push("srt".to_string());
+    }
+    args
 }
 
 /// Register a download and run it in the background once a slot is free
@@ -938,16 +1045,6 @@ async fn run_download_job(
 
     let ytdlp = download::get_ytdlp_path(&app);
     let ffmpeg = download::get_ffmpeg_path(&app);
-    let (format_args, audio_only) =
-        download::resolve_format_args(format_id.as_deref(), &settings.default_quality);
-    let mut extra_args = settings.extra_args.clone();
-    if !download::can_embed_thumbnail(format_id.as_deref(), &settings.default_quality) {
-        extra_args.retain(|a| a != "--embed-thumbnail");
-    }
-    if !audio_only {
-        extra_args.extend(settings.subtitle_args.iter().cloned());
-    }
-
     // Per-download options saved with the row (trim range, playlist folder).
     let opts = db
         .lock()
@@ -955,7 +1052,7 @@ async fn run_download_job(
         .and_then(|d| d.get_download_core(&id).ok().flatten())
         .map(|core| download::DownloadOptions::from_json(&core.options))
         .unwrap_or_default();
-    extra_args.extend(opts.live_args());
+    let (format_args, extra_args, _audio_only) = job_args(&settings, format_id.as_deref(), &opts);
     if opts.wait_for_video {
         let _ = progress_tx
             .send(DownloadProgress {
@@ -966,12 +1063,6 @@ async fn run_download_job(
                 status: "waiting".to_string(),
             })
             .await;
-    }
-    if let Some(section) = opts.section.as_deref() {
-        extra_args.push("--download-sections".to_string());
-        extra_args.push(format!("*{}", section));
-        // Cut exactly at the requested times instead of the nearest keyframe.
-        extra_args.push("--force-keyframes-at-cuts".to_string());
     }
 
     let file_suffix =
@@ -1827,6 +1918,31 @@ pub async fn open_external(url: String) -> Result<(), String> {
     }
 }
 
+/// Files the OS would run rather than show (programs, scripts, shortcuts).
+pub(crate) fn is_executable_like(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "exe" | "com" | "bat" | "cmd" | "msi" | "msix" | "appx" | "ps1" | "psm1" | "vbs" | "vbe"
+            | "js" | "jse" | "wsf" | "wsh" | "hta" | "scr" | "pif" | "cpl" | "lnk" | "url" | "reg"
+            | "jar" | "sh" | "bash" | "command" | "app" | "desktop" | "appimage" | "run" | "py"
+            | "pkg" | "dmg" | "deb" | "rpm" | "apk"
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return meta.is_file() && meta.permissions().mode() & 0o111 != 0;
+        }
+    }
+    false
+}
+
 /// Opens a downloaded file with the default app.
 /// Returns `true` when the exact file was opened, `false` when the file is gone
 /// and its folder was opened instead. Never opens a "similar looking" file.
@@ -1859,6 +1975,14 @@ pub async fn open_path(path: String) -> Result<bool, String> {
             resolve_recorded_file(&normalized)
         };
         if let Some(found) = resolved {
+            // Downloads are media; something runnable is only shown, never run
+            if found.is_file() && is_executable_like(&found) {
+                log::warn!("[open_path] refusing to run '{}', showing its folder", found.display());
+                let folder = found.parent().unwrap_or(&found);
+                return open::that(folder)
+                    .map(|_| false)
+                    .map_err(|e| format!("Failed to open '{}': {}", folder.display(), e));
+            }
             return open::that(&found)
                 .map(|_| true)
                 .map_err(|e| format!("Failed to open '{}': {}", found.display(), e));
@@ -2757,5 +2881,256 @@ mod stream_tests {
         assert_eq!(q[0]["height"], 1080);
         assert_eq!(q[0]["formatId"], "137");
         assert!(q.iter().all(|x| x["url"] != "u96"));
+    }
+}
+
+#[cfg(test)]
+mod open_guard_tests {
+    use super::is_executable_like;
+    use std::path::Path;
+
+    #[test]
+    fn programs_are_not_opened() {
+        for p in ["a/setup.EXE", "x.bat", "y.lnk", "z.ps1", "app.AppImage", "s.sh"] {
+            assert!(is_executable_like(Path::new(p)), "{p}");
+        }
+        for p in ["video.mp4", "song.mp3", "subs.srt", "notes.txt", "no_extension_missing"] {
+            assert!(!is_executable_like(Path::new(p)), "{p}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_settings_tests {
+    use super::{download_settings_from, job_args, sponsorblock_categories, subtitle_args};
+    use crate::download::DownloadOptions;
+
+    fn settings(pairs: &[(&str, &str)]) -> super::DownloadSettings {
+        let map: std::collections::HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let get = |k: &str| map.get(k).cloned().unwrap_or_default();
+        download_settings_from(&get, || "dl".to_string())
+    }
+
+    #[test]
+    fn a_clip_gets_no_chapters_or_subtitles() {
+        let s = settings(&[("subtitles", "embed")]);
+        let clip = DownloadOptions { section: Some("0:02-0:10".into()), ..Default::default() };
+        let (_, args, _) = job_args(&s, Some("720p"), &clip);
+        assert!(args.contains(&"--no-embed-chapters".to_string()));
+        assert!(!args.contains(&"--embed-subs".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--download-sections", "*0:02-0:10"]));
+
+        let (_, args, _) = job_args(&s, Some("720p"), &DownloadOptions::default());
+        assert!(args.contains(&"--embed-chapters".to_string()));
+        assert!(args.contains(&"--embed-subs".to_string()));
+    }
+
+    #[test]
+    fn settings_become_arguments_in_order() {
+        let s = settings(&[
+            ("concurrent_fragments", "16"),
+            ("proxy", "socks5://127.0.0.1:1080"),
+            ("container", "webm"),
+            ("ytdlp_flags", "--concurrent-fragments 2"),
+        ]);
+        let (fmt, args, _) = job_args(&s, None, &DownloadOptions::default());
+        assert!(fmt.windows(2).any(|w| w == ["--merge-output-format", "webm/mkv"]));
+        // WebM holds no cover
+        assert!(!args.contains(&"--embed-thumbnail".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--proxy", "socks5://127.0.0.1:1080"]));
+        // The user's own flag comes after the setting, so it wins
+        let ours = args.iter().position(|a| a == "16").unwrap();
+        let theirs = args.iter().position(|a| a == "2").unwrap();
+        assert!(theirs > ours);
+    }
+
+    #[test]
+    fn subtitles_embed_or_files() {
+        assert!(subtitle_args("off", "en", true).is_empty());
+        let embed = subtitle_args("embed", "", true);
+        assert_eq!(
+            embed,
+            vec!["--ignore-errors", "--write-subs", "--write-auto-subs", "--sub-langs", "en.*,ru.*", "--embed-subs", "--compat-options", "no-keep-subs"]
+        );
+        let files = subtitle_args("files", "de;rm -rf", false);
+        assert_eq!(files, vec!["--ignore-errors", "--write-subs", "--sub-langs", "derm-rf", "--convert-subs", "srt"]);
+    }
+
+    #[test]
+    fn only_known_sponsorblock_categories() {
+        assert_eq!(sponsorblock_categories(""), None);
+        assert_eq!(sponsorblock_categories("bogus"), None);
+        assert_eq!(sponsorblock_categories("sponsor, intro,x,outro").as_deref(), Some("sponsor,intro,outro"));
+    }
+}
+
+/// Real downloads with the app's own yt-dlp and ffmpeg (needs the network).
+/// `cargo test --lib stress_real_downloads -- --ignored --nocapture`
+/// Writes one JSON line per case to `$YTDL_STRESS_OUT/report.jsonl`.
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const YT_ZOO: &str = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+    const YT_MULTI: &str = "https://www.youtube.com/watch?v=0e3GPea1Tyg";
+    const YT_HDR: &str = "https://www.youtube.com/watch?v=tO01J-M3g0U";
+    const YT_BBB60: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
+    const DIRECT: &str = "https://download.blender.org/peach/trailer/trailer_1080p.ogg";
+    const HLS: &str = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
+
+    #[derive(Clone)]
+    struct Case {
+        name: &'static str,
+        url: &'static str,
+        settings: Vec<(&'static str, &'static str)>,
+        format: Option<&'static str>,
+        section: Option<&'static str>,
+        cancel_after: Option<u64>,
+    }
+
+    fn case(name: &'static str, url: &'static str, settings: &[(&'static str, &'static str)]) -> Case {
+        Case { name, url, settings: settings.to_vec(), format: None, section: None, cancel_after: None }
+    }
+
+    fn tools() -> (String, String) {
+        let bin = std::path::PathBuf::from(std::env::var("APPDATA").expect("APPDATA"))
+            .join("com.ytdl.desktop")
+            .join("binaries");
+        (
+            bin.join("yt-dlp.exe").to_string_lossy().to_string(),
+            bin.join("ffmpeg.exe").to_string_lossy().to_string(),
+        )
+    }
+
+    async fn run_case(c: Case, out: std::path::PathBuf) -> serde_json::Value {
+        let (ytdlp, ffmpeg) = tools();
+        let dir = out.join(c.name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut map: HashMap<String, String> = c.settings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        map.insert("download_path".into(), dir.to_string_lossy().to_string());
+        let get = |k: &str| map.get(k).cloned().unwrap_or_default();
+        let settings = download_settings_from(&get, String::new);
+        let opts = download::DownloadOptions { section: c.section.map(String::from), ..Default::default() };
+        let (format_args, extra_args, audio_only) = job_args(&settings, c.format, &opts);
+        let template = download::build_output_template(&settings.download_dir, "flat", &opts, "");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        if let Some(secs) = c.cancel_after {
+            let ctx = cancel_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                let _ = ctx.send(true);
+            });
+        }
+        let collector = tokio::spawn(async move {
+            let mut ev = Vec::new();
+            while let Some(p) = rx.recv().await {
+                ev.push(p);
+            }
+            ev
+        });
+        let started = std::time::Instant::now();
+        let result = download::run_download(
+            &ytdlp, &ffmpeg, c.url, &template, &format_args, &extra_args, tx, cancel_rx, c.name.to_string(),
+        )
+        .await;
+        drop(cancel_tx);
+        let elapsed = started.elapsed().as_secs_f64();
+        let events = collector.await.unwrap_or_default();
+        let pcts: Vec<f64> = events.iter().map(|e| e.progress).collect();
+        let monotonic = pcts.windows(2).all(|w| w[1] + 0.01 >= w[0]);
+        let statuses: std::collections::BTreeSet<String> = events.iter().map(|e| e.status.clone()).collect();
+        let speeds: Vec<String> = events.iter().map(|e| e.speed.clone()).filter(|s| !s.is_empty()).collect();
+        let files: Vec<serde_json::Value> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| serde_json::json!({"name": e.file_name().to_string_lossy(), "size": e.metadata().map(|m| m.len()).unwrap_or(0)}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (ok, path, error, kind) = match &result {
+            Ok(p) => (true, p.clone(), String::new(), String::new()),
+            Err(e) => {
+                let msg = e.to_string();
+                (false, String::new(), msg.clone(), download::classify_download_error(&msg).to_string())
+            }
+        };
+        let line = serde_json::json!({
+            "case": c.name, "url": c.url, "ok": ok, "path": path, "error": error, "kind": kind,
+            "cancelled": matches!(result, Err(crate::error::AppError::Cancelled)),
+            "elapsed": (elapsed * 10.0).round() / 10.0, "audio_only": audio_only,
+            "events": events.len(), "distinct_pct": pcts.iter().map(|p| (p * 10.0) as i64).collect::<std::collections::BTreeSet<_>>().len(),
+            "max_pct": pcts.iter().cloned().fold(0.0, f64::max), "monotonic": monotonic,
+            "statuses": statuses, "speed_samples": speeds.len(), "last_speed": speeds.last().cloned().unwrap_or_default(),
+            "files": files, "format_args": format_args, "extra_args": extra_args,
+        });
+        println!("[stress] {} ok={} {:.1}s events={} {}", c.name, ok, elapsed, events.len(), error.lines().last().unwrap_or(""));
+        line
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[ignore]
+    async fn stress_real_downloads() {
+        let out = std::path::PathBuf::from(std::env::var("YTDL_STRESS_OUT").expect("YTDL_STRESS_OUT"));
+        std::fs::create_dir_all(&out).unwrap();
+        let only = std::env::var("YTDL_STRESS_ONLY").unwrap_or_default();
+
+        let functional = vec![
+            Case { format: None, ..case("mp4_default_subs_embed", YT_ZOO, &[("subtitles", "embed"), ("subtitle_langs", "en")]) },
+            case("mkv_compat_srt", YT_ZOO, &[("container", "mkv"), ("video_codec", "compatible"), ("subtitles", "files"), ("subtitle_langs", "en,de"), ("subtitle_auto", "false")]),
+            case("webm", YT_ZOO, &[("container", "webm")]),
+            Case { format: Some("audio"), ..case("audio_mp3_320", YT_ZOO, &[("audio_format", "mp3"), ("audio_bitrate", "320")]) },
+            Case { format: Some("audio"), ..case("audio_opus_128", YT_ZOO, &[("audio_format", "opus"), ("audio_bitrate", "128")]) },
+            Case { format: Some("audio"), ..case("audio_flac", YT_ZOO, &[("audio_format", "flac")]) },
+            Case { format: Some("audio"), ..case("audio_wav", YT_ZOO, &[("audio_format", "wav")]) },
+            Case { format: Some("audio"), ..case("audio_m4a", YT_ZOO, &[("audio_format", "m4a"), ("audio_bitrate", "256")]) },
+            Case { format: Some("audio"), ..case("audio_original", YT_ZOO, &[]) },
+            Case { format: Some("bestvideo[height<=144]+bestaudio"), ..case("raw_selector", YT_ZOO, &[]) },
+            Case { format: Some("1080p"), section: Some("0:10-0:20"), ..case("trim_1080p60", YT_BBB60, &[]) },
+            Case { format: Some("1080p"), section: Some("0:05-0:15"), ..case("hdr_kept", YT_HDR, &[("video_codec", "hdr")]) },
+            Case { format: Some("1080p"), section: Some("0:05-0:15"), ..case("hdr_to_sdr", YT_HDR, &[]) },
+            Case { format: Some("audio"), ..case("sponsor_remove_audio", YT_MULTI, &[("audio_format", "m4a"), ("sponsorblock", "remove"), ("sponsorblock_categories", "sponsor,selfpromo")]) },
+            Case { format: Some("360p"), ..case("sponsor_mark", YT_HDR, &[("sponsorblock", "mark")]) },
+            Case { format: Some("360p"), section: Some("0:02-0:10"), ..case("mkv_trim_subs", YT_ZOO, &[("container", "mkv"), ("subtitles", "embed"), ("subtitle_langs", "en")]) },
+            case("impersonate_chrome", YT_ZOO, &[("impersonate", "true")]),
+            case("dead_proxy", YT_ZOO, &[("proxy", "socks5://127.0.0.1:9")]),
+            case("unavailable_video", "https://www.youtube.com/watch?v=aaaaaaaaaaa", &[]),
+            Case { format: Some("360p"), ..case("hls_fragments8", HLS, &[("concurrent_fragments", "8")]) },
+            case("thumbnail_off_metadata_off", YT_ZOO, &[("embed_thumbnail", "false"), ("embed_metadata", "false"), ("embed_chapters", "false")]),
+            case("user_flags_last", YT_ZOO, &[("ytdlp_flags", "--concurrent-fragments 2 --exec calc.exe")]),
+        ];
+        // Same file, one at a time, to compare speeds fairly
+        let speed = vec![
+            case("direct_native", DIRECT, &[]),
+            Case { format: Some("480p"), ..case("yt480_native", YT_BBB60, &[]) },
+            Case { format: Some("360p"), ..case("hls_fragments1", HLS, &[("concurrent_fragments", "1")]) },
+        ];
+        let cancel = vec![Case { cancel_after: Some(8), ..case("cancel_4k", YT_BBB60, &[]) }];
+
+        let pick = |v: Vec<Case>| -> Vec<Case> {
+            v.into_iter().filter(|c| only.is_empty() || only.split(',').any(|o| c.name.contains(o))).collect()
+        };
+        let mut lines = Vec::new();
+
+        // Four at a time, like the app's queue with several slots
+        let functional = pick(functional);
+        for chunk in functional.chunks(4) {
+            let mut set = tokio::task::JoinSet::new();
+            for c in chunk.iter().cloned() {
+                set.spawn(run_case(c, out.clone()));
+            }
+            while let Some(r) = set.join_next().await {
+                lines.push(r.unwrap());
+            }
+        }
+        for c in pick(speed).into_iter().chain(pick(cancel)) {
+            lines.push(run_case(c, out.clone()).await);
+        }
+        let report: String = lines.iter().map(|l| format!("{}\n", l)).collect();
+        std::fs::write(out.join("report.jsonl"), report).unwrap();
     }
 }

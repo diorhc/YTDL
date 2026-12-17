@@ -22,6 +22,7 @@ pub mod subtitles;
 pub mod translate;
 pub mod offline_translate;
 pub mod live_watch;
+pub mod secrets;
 #[cfg(target_os = "android")]
 pub mod android_bridge;
 #[cfg(target_os = "android")]
@@ -126,6 +127,10 @@ pub fn run() {
                 log::error!("[YTDL] Database migration failed: {}", e);
                 e
             })?;
+            // Old versions kept the OpenAI key in the database file
+            if let Err(e) = database.migrate_secrets() {
+                log::warn!("[YTDL] Could not move secrets to the password store: {}", e);
+            }
             log::info!("[YTDL] Database ready");
 
             // Downloads that were running when the app quit can't report back:
