@@ -7,21 +7,24 @@ You can override these by setting environment variables.
 """
 
 import os
-import secrets
 from pathlib import Path
 
 # Application Settings
 APP_NAME = "YTDL"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 DEBUG_MODE = os.environ.get('DEBUG_MODE', 'false').lower() in ('true', '1', 'yes', 'on')
 
 # Flask Settings
 FLASK_SECRET_KEY = os.environ.get('FLASK_SECRET_KEY')
-FLASK_HOST = os.environ.get('FLASK_HOST', '0.0.0.0')
+# 127.0.0.1: only this computer. Set FLASK_HOST=0.0.0.0 to open it to your network.
+FLASK_HOST = os.environ.get('FLASK_HOST', '127.0.0.1')
 FLASK_PORT = int(os.environ.get('FLASK_PORT', '5005'))
 
 # Download Settings
-DOWNLOAD_PATH = Path(os.environ.get('DOWNLOAD_PATH', './downloads'))
+# Relative paths are taken from this folder, not from where the app was started
+DOWNLOAD_PATH = Path(os.environ.get('DOWNLOAD_PATH', 'downloads'))
+if not DOWNLOAD_PATH.is_absolute():
+    DOWNLOAD_PATH = Path(__file__).resolve().parent / DOWNLOAD_PATH
 MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024  # 10GB default limit
 DEFAULT_QUALITY = os.environ.get('DEFAULT_QUALITY', 'best')
 
@@ -34,6 +37,10 @@ ALLOWED_SCHEMES = ['http', 'https']
 MAX_URL_LENGTH = 4096
 MAX_FILENAME_LENGTH = 255
 INSECURE_SSL = os.environ.get('INSECURE_SSL', 'false').lower() in ('true', '1', 'yes', 'on')
+# Honour X-Forwarded-For for rate limiting (only behind your own reverse proxy)
+TRUST_PROXY = os.environ.get('TRUST_PROXY', 'false').lower() in ('true', '1', 'yes', 'on')
+# Allow links to private LAN addresses (10.x, 192.168.x, ...), e.g. a NAS
+ALLOW_PRIVATE_URLS = os.environ.get('ALLOW_PRIVATE_URLS', 'false').lower() in ('true', '1', 'yes', 'on')
 
 # Logging Settings
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO')
@@ -54,6 +61,8 @@ REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '45'))
 SOCKET_TIMEOUT = int(os.environ.get('SOCKET_TIMEOUT', '60'))
 
 # Performance Settings
+# DASH/HLS fragments downloaded side by side (yt-dlp's own default is 1)
+CONCURRENT_FRAGMENTS = max(1, min(32, int(os.environ.get('CONCURRENT_FRAGMENTS', '8'))))
 HTTP_CHUNK_SIZE = int(os.environ.get('HTTP_CHUNK_SIZE', '10485760'))  # 10MB
 
 # Rate Limiting Settings
@@ -108,6 +117,8 @@ def get_config_summary() -> dict:
         'cache_ttl': VIDEO_INFO_CACHE_TTL,
         'max_retries': MAX_RETRIES,
         'insecure_ssl': INSECURE_SSL,
+        'host': FLASK_HOST,
+        'port': FLASK_PORT,
     }
 
 

@@ -25,13 +25,18 @@ jobs:
           test -f v2/requirements.txt
           test -f v2/launcher.sh
           test -f v2/launcher.bat
+          test -f v2/tui.py
+          test -f v2/static/app.js
+          test -f v2/static/vendor/motion.js
 
       - name: Create portable archives
         run: |
           mkdir -p release-assets
           cd v2
-          zip -r ../release-assets/YTDL-v2-windows.zip .
-          tar -czf ../release-assets/YTDL-v2-unix.tar.gz .
+          # Tests and local data are not part of the app
+          zip -r ../release-assets/YTDL-v2-windows.zip . -x 'tests/*' 'downloads/*' '*__pycache__*' 'requirements-dev.txt' 'PRODUCT.md' 'DESIGN.md'
+          tar --exclude=./tests --exclude=./downloads --exclude='__pycache__' --exclude=./requirements-dev.txt --exclude=./PRODUCT.md --exclude=./DESIGN.md \
+            -czf ../release-assets/YTDL-v2-unix.tar.gz .
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v2.')

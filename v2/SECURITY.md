@@ -1,183 +1,75 @@
 # Security Policy
 
-## Overview
+YTDL v2 is a local web app: it is meant to run on your own computer (or your
+home network), not on the public internet. This page lists what protects it.
 
-This document outlines the security measures implemented in the YouTube Downloader application.
+## Network
 
-## Security Fixes Applied
+- The server listens on `127.0.0.1` by default. Set `FLASK_HOST=0.0.0.0` only
+  if other devices on your network should reach it.
+- The Werkzeug debugger is never enabled (it allows running code), even with
+  `DEBUG_MODE=true`.
+- No CORS headers: other websites open in your browser can't read files from
+  the app.
+- JSON endpoints accept only `Content-Type: application/json`, so a page on
+  another site can't trigger them with a plain form post.
 
-### 1. Path Traversal Prevention (CWE-22)
+## Files (CWE-22)
 
-**Issue**: Improper validation of file paths could allow attackers to access files outside the downloads directory.
+- File paths never come from the browser. Downloads are served and opened by
+  download ID or by file name; the name is looked up in a listing of the
+  downloads folder, so a request can't point outside it.
+- Only exact (case-insensitive) name matches are served. Partial "similar
+  name" matching was removed: it could hand out the wrong file.
 
-**Fix**:
+## Outgoing requests (SSRF, CWE-918)
 
-- Enhanced `validate_safe_path()` function used throughout the application
-- All file operations now validate paths against the base downloads directory
-- Prevents `../` and other directory traversal patterns
+- Links must be `http(s)` and must not carry a user name or password.
+- The host name is resolved and every address is checked: loopback,
+  link-local (cloud metadata, `169.254.x`), private LANs (`10.x`,
+  `172.16-31.x`, `192.168.x`, `fc00::/7`), multicast and reserved addresses are
+  refused. This also catches tricks like `127.1` or names that point inward.
+  `ALLOW_PRIVATE_URLS=true` allows LAN addresses (e.g. a NAS).
+- VPN "fake IP" ranges (`198.18.0.0/15`, `100.64.0.0/10`) stay allowed.
+- The thumbnail proxy only fetches thumbnails the server returned itself
+  (`/api/thumbnail/<token>`), follows redirects only to public addresses, and
+  serves only images (no SVG/HTML), max 8 MB.
 
-**Files affected**: `web_app.py`
+## Error messages (CWE-209)
 
-### 2. Server-Side Request Forgery (SSRF) Prevention (CWE-918)
+Exception text and local paths stay in the server log. The browser gets a
+short fixed message ("This video is private.", "Download failed.", ...).
+User-supplied values are escaped before they go into a log line.
 
-**Issue**: User-supplied URLs could be used to make requests to internal resources.
+## Browser side (XSS, CWE-79)
 
-**Fix**:
+Titles, languages, notices and error messages from sites are inserted as text,
+never as HTML. Images are only loaded from the app's own thumbnail proxy or
+`https:` addresses. The Content-Security-Policy allows scripts, styles and fonts
+only from the app itself (`/static`): no inline code, no CDN, so an injected
+`<script>` or `onclick` would not run.
 
-- Added `validate_url()` function to check all incoming URLs
-- Blocks localhost, private IP ranges (RFC 1918), loopback addresses
-- Only allows http:// and https:// schemes
-- Blocks internal domain patterns (.local, .internal, .corp, .lan)
+## Input checks
 
-**Endpoints protected**:
+- Quality must be one of `best, 4k, 1440p, 1080p, 720p, 480p, 360p, 240p, 144p`.
+- Trim times must be numbers between 0 and 7 days.
+- Audio language codes: letters, digits, `-` and `_` only.
+- File names are cleaned (no path separators, reserved characters or Windows
+  device names) and `%` is escaped for yt-dlp's name template.
+- Rate limiting per client address. `X-Forwarded-For` is trusted only with
+  `TRUST_PROXY=true` (behind your own reverse proxy).
 
-- `/api/video_info`
-- `/api/download`
-- `/api/debug_formats`
+## Environment variables
 
-### 3. Command Injection Prevention (CWE-78)
+| Variable              | Default     | Purpose                                              |
+| --------------------- | ----------- | ---------------------------------------------------- |
+| `FLASK_HOST`          | `127.0.0.1` | Listen address                                       |
+| `ALLOW_PRIVATE_URLS`  | `false`     | Allow links to LAN addresses                         |
+| `TRUST_PROXY`         | `false`     | Trust `X-Forwarded-For` for rate limiting            |
+| `DOWNLOADS_API_TOKEN` | (none)      | Protects `/api/completed_downloads` (`X-API-Token`)  |
+| `INSECURE_SSL`        | `false`     | Skip certificate checks (only for sites you trust)   |
 
-**Issue**: File paths passed to system commands could be manipulated.
+## Reporting a vulnerability
 
-**Fix**:
-
-- Explicitly set `shell=False` in all `subprocess.Popen()` calls
-- Use list of arguments instead of string commands
-- Validate all file paths before passing to system commands
-
-**Files affected**: `web_app.py` (`open_file` endpoint)
-
-### 4. Insecure Secret Key Generation (CWE-330)
-
-**Issue**: Flask SECRET_KEY was generated on each startup using `os.urandom(24)`, making sessions invalid after restart.
-
-**Fix**:
-
-- Implemented `get_secret_key()` function with proper key management
-- Priority order:
-  1. `FLASK_SECRET_KEY` environment variable
-  2. Persistent `.secret_key` file (auto-generated, 32 bytes)
-- Key file permissions set to 0600 (owner read/write only)
-- `.secret_key` added to `.gitignore`
-
-### 5. Cross-Site Scripting (XSS) Prevention
-
-**Issue**: Missing security headers could allow XSS attacks.
-
-**Fix**:
-
-- Added Content Security Policy (CSP) headers
-- Policy includes:
-  - `default-src 'self'` - Only load resources from same origin
-  - `script-src 'self' 'unsafe-inline'` - Allow inline scripts (required for current implementation)
-  - `frame-ancestors 'none'` - Prevent clickjacking
-  - `base-uri 'self'` - Prevent base tag injection
-- Added proper cache control headers
-- Added `no-store` for dynamic content
-
-### 6. Additional Security Headers
-
-- `X-Content-Type-Options: nosniff` - Prevent MIME type sniffing
-- `X-Frame-Options: DENY` - Prevent clickjacking
-- `Referrer-Policy: no-referrer` - Don't send referrer information
-- Removed deprecated `X-XSS-Protection` header
-
-## Environment Variables
-
-### Security Configuration
-
-```bash
-# Flask secret key (recommended for production)
-export FLASK_SECRET_KEY="your-secure-random-key-here"
-
-# API token for completed downloads endpoint (optional)
-export DOWNLOADS_API_TOKEN="your-api-token-here"
-```
-
-### Generating Secure Keys
-
-```bash
-# Generate a secure secret key (Linux/macOS)
-python3 -c "import os; print(os.urandom(32).hex())"
-
-# Generate a secure secret key (Windows PowerShell)
-python -c "import os; print(os.urandom(32).hex())"
-```
-
-## File Permissions
-
-The application automatically sets secure permissions:
-
-- `.secret_key` - 0600 (owner read/write only)
-
-## Best Practices
-
-### Deployment
-
-1. **Always set FLASK_SECRET_KEY** in production:
-
-   ```bash
-   export FLASK_SECRET_KEY="$(python3 -c 'import os; print(os.urandom(32).hex())')"
-   ```
-
-2. **Use HTTPS** in production (enable Strict-Transport-Security):
-
-   - Uncomment HSTS header in `add_security_headers()` function
-   - Use a reverse proxy (nginx, Apache) with SSL certificate
-
-3. **Restrict network access**:
-
-   - Don't expose directly to the internet
-   - Use firewall rules to limit access
-   - Consider VPN or authentication layer
-
-4. **Keep dependencies updated**:
-
-   ```bash
-   pip install --upgrade -r requirements.txt
-   ```
-
-5. **Monitor logs** for suspicious activity
-
-### Development
-
-1. **Never commit** `.secret_key` file (it's in .gitignore)
-2. **Test security features** before deploying
-3. **Review all user inputs** for proper validation
-
-## Reporting Security Issues
-
-If you discover a security vulnerability, please:
-
-1. **Do NOT** open a public GitHub issue
-2. Email the maintainer privately
-3. Include:
-   - Description of the vulnerability
-   - Steps to reproduce
-   - Potential impact
-   - Suggested fix (if any)
-
-## Compliance
-
-This application implements security measures aligned with:
-
-- OWASP Top 10 Web Application Security Risks
-- CWE (Common Weakness Enumeration) standards
-- SANS Top 25 Most Dangerous Software Errors
-
-## Changelog
-
-### 2026-01-01
-
-- Fixed Path Traversal vulnerability (CWE-22)
-- Fixed SSRF vulnerability (CWE-918)
-- Fixed Command Injection vulnerability (CWE-78)
-- Improved SECRET_KEY generation (CWE-330)
-- Added Content Security Policy
-- Enhanced security headers
-- Added URL validation
-- Improved path validation
-
----
-
-**Note**: Security is an ongoing process. Regular updates and audits are recommended.
+Open a private security advisory on GitHub:
+<https://github.com/diorhc/YTDL/security/advisories/new>

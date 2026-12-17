@@ -1,263 +1,184 @@
 <div align="center">
 
-![Demo](https://i.imgur.com/pAeRvcz.png)
-
 # YTDL v2
 
-[![Python](https://img.shields.io/badge/python-3.8+-blue.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/flask-web%20interface-green.svg?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-lightgrey.svg?style=for-the-badge)](https://github.com/diorhc/YTDL)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge)](LICENSE)
+**A video downloader you open in a browser. Runs on Windows, Linux, macOS and Android (Termux) without installation.**
 
-**Простой и мощный загрузчик видео с веб-интерфейсом.**
-Скачивайте видео до 8K с YouTube, VK, Dzen, Rutube, Instagram, TikTok и других платформ.
+[← Back to YTDL](../README.md)
 
 </div>
 
 ---
 
-## ✨ Возможности
+## Install
 
-|                                                           |                                                               |
-| --------------------------------------------------------- | ------------------------------------------------------------- |
-| **📹 Загрузка видео** — до 8K, аудио MP3, метаданные      | **🌐 Веб-интерфейс** — тёмная/светлая тема, прогресс, история |
-| **⚡ Два режима** — Ultra (раздельные потоки) и Standard  | **✂️ Обрезка видео** — по времени через FFmpeg                |
-| **🔄 Автовосстановление** — повторы при 403, SSL fallback | **🌍 Мультиплатформа** — Windows, macOS, Linux, Android       |
+Download the archive from [**Releases**](https://github.com/diorhc/YTDL/releases): look for the newest release whose name starts with **v2**. The archive has no top folder, so unpack it into a folder of its own.
 
----
+### Windows
 
-## 📥 Установка
+1. Download `YTDL-v2-windows.zip` and unpack it into a new folder, e.g. `C:\YTDL`.
+2. Run `launcher.bat`. The first start takes a few minutes: it downloads a private Python, the packages and FFmpeg into that folder. Nothing is installed into Windows.
+3. In the control panel press `s` (**Start web interface**). The browser opens [localhost:5005](http://localhost:5005).
 
-> **Важно:** Не используйте `git clone` — скачивайте готовый релиз со страницы Releases.
-
-### 🖥️ Windows
-
-1. Перейдите на страницу [**Releases**](https://github.com/diorhc/YTDL/releases)
-2. Скачайте **`YTDL-v2-windows.zip`**
-3. Распакуйте архив в любую папку
-4. Запустите **`launcher.bat`**
-5. Выберите пункт **2 (Setup)** — установятся Python, FFmpeg и зависимости
-6. Выберите пункт **1 (Web Interface)** → откроется браузер на [localhost:5005](http://localhost:5005)
-
-<details>
-<summary>Создать ярлык на рабочем столе (PowerShell)</summary>
-
-```powershell
-$desktop = "$env:USERPROFILE\Desktop"
-$WshShell = New-Object -comObject WScript.Shell
-$Shortcut = $WshShell.CreateShortcut("$desktop\YTDL.lnk")
-$Shortcut.TargetPath = "$(Resolve-Path 'launcher.bat')"
-$Shortcut.WorkingDirectory = (Get-Location).Path
-$Shortcut.Description = "YTDL Launcher"
-$Shortcut.Save()
-```
-
-</details>
-
-### 🐧 Linux / 🍎 macOS
-
-1. Перейдите на страницу [**Releases**](https://github.com/diorhc/YTDL/releases)
-2. Скачайте **`YTDL-v2-unix.tar.gz`**
-3. Распакуйте и запустите:
+### Linux and macOS
 
 ```bash
-tar -xzf YTDL-v2-unix.tar.gz
-cd YTDL-v2
-chmod +x launcher.sh
+mkdir ~/YTDL && tar -xzf YTDL-v2-unix.tar.gz -C ~/YTDL
+cd ~/YTDL
 ./launcher.sh
-# Выберите 2 (Setup), затем 1 (Launch)
 ```
 
-> 📖 Подробнее: [README_UNIX.md](README_UNIX.md)
+Like on Windows, the first start downloads a private Python, the packages and FFmpeg into that folder (a few minutes, no `sudo`, nothing installed into the system). Each download is checked against its SHA-256. Works on Linux x86-64 and ARM64 with glibc, and on Intel and Apple Silicon Macs; you only need `curl` or `wget`.
 
-### 🤖 Android (Termux)
+On other systems (Alpine and other musl-based distros, 32-bit) the launcher uses the system's Python 3.9+ instead, and you install FFmpeg yourself:
 
-1. Установите [**Termux**](https://f-droid.org/packages/com.termux/) из F-Droid (не из Google Play!)
-2. В Termux:
+| System | Command |
+| --- | --- |
+| Debian, Ubuntu | `sudo apt install python3 python3-venv ffmpeg` |
+| Fedora | `sudo dnf install python3 ffmpeg` |
+| Alpine | `sudo apk add python3 ffmpeg` |
+
+### Android (Termux)
+
+1. Install [**Termux from F-Droid**](https://f-droid.org/packages/com.termux/). The Google Play version is outdated and doesn't work.
+2. In Termux:
 
 ```bash
 pkg update -y && pkg upgrade -y
-pkg install -y wget tar
-cd ~
-# Скачайте YTDL-v2-unix.tar.gz со страницы Releases:
-# https://github.com/diorhc/YTDL/releases
-wget https://github.com/diorhc/YTDL/releases/latest/download/YTDL-v2-unix.tar.gz
+pkg install -y wget
+mkdir ~/YTDL && cd ~/YTDL
+wget https://github.com/diorhc/YTDL/releases/download/v2.2.0/YTDL-v2-unix.tar.gz
 tar -xzf YTDL-v2-unix.tar.gz
-cd YTDL-v2
-chmod +x launcher_termux.sh setup_termux.sh
-./launcher_termux.sh
-# Выберите 3 → 4 → 5 (установка), затем 1 (запуск)
+bash launcher_termux.sh
 ```
 
-> 📖 Подробнее: [README_TERMUX.md](README_TERMUX.md)
+The launcher installs Python, FFmpeg and Node.js with `pkg` (Node.js is what YouTube needs on Android), then asks once for storage access. Downloads go to the phone's **Download/YTDL** folder, where the gallery and file manager see them.
 
----
+Don't upgrade pip with `pip install --upgrade pip` in Termux: it breaks Termux's Python. Use `pkg upgrade python-pip`.
 
-## 🌐 Использование — Веб-интерфейс
+## Control panel
 
-```mermaid
-graph LR
-    A[Запуск сервера] --> B[Браузер localhost:5005]
-    B --> C[Вставить URL]
-    C --> D[Выбрать качество]
-    D --> E[Скачать]
-    E --> F[Готово]
-```
+The launchers open a control panel in the terminal:
 
-1. Запустите сервер через лаунчер
-2. Откройте браузер → [localhost:5005](http://localhost:5005)
-3. Вставьте ссылку на видео
-4. Выберите качество и нажмите «Скачать»
+| Key | Action |
+| --- | --- |
+| `s` | Start or stop the web interface; its log shows in the same window |
+| `o` | Open it in the browser |
+| `p` | Phone access: open it to your Wi-Fi and show the address and a QR code |
+| `u` | Update yt-dlp |
+| `r` | Install or repair packages |
+| `f` | Install FFmpeg (Windows, Linux, macOS) |
+| `q` | Quit |
 
-**Доступно:** переключение темы, обрезка видео, выбор аудиодорожки, история загрузок, прогресс в реальном времени
+Start the panel with `--plain` for a simple text menu.
 
----
+## Using it
 
-## 🖱️ Использование — Командная строка
+Paste a link and press a quality or an audio format: the download starts at once. The line under the link shows which site was recognised and how the file will be saved. Finished files are in the `downloads` folder (Download/YTDL on Android), and the browser can save a copy too.
+
+**Format and extras** under the buttons offers everything yt-dlp and FFmpeg can do. Your choices are remembered.
+
+| Option | What it does |
+| --- | --- |
+| Video file | MP4, MKV or WebM |
+| Video codec | **Plays everywhere**: H.264 + AAC. **Best quality**: AV1/VP9, sharper at the same size |
+| Frame rate, HDR | Limit to 60 or 30 fps; keep HDR when the video has it |
+| Exact format | A specific format from yt-dlp's list instead of the quality buttons |
+| Audio | MP3, M4A, Opus, FLAC, WAV at 320/192/128 kbit/s; loudness levelling (EBU R128) |
+| Audio tracks | Pick the language, or put several languages into one file |
+| Subtitles | Chosen languages and YouTube's automatic ones: inside the video, as `.srt`, or burned into the picture |
+| SponsorBlock | Cut out or mark as chapters the categories you choose (YouTube) |
+| Add and keep | Chapters, cover and tags; one file per chapter (ZIP); skip videos you already have |
+
+Also: download only a part (**Trim**, exact frames), record a live stream from the start, history, progress by stage.
+
+**Playlists and channels.** A playlist or channel link lists up to 500 videos to tick. They download through a queue, 3 at a time.
+
+**Settings** (the sliders button at the top): interface language (22 languages), **sign in with a browser** (its cookies, for "not a bot" checks, age-restricted and members-only videos), proxy and speed limit. They can only be changed on the computer that runs YTDL, not from a phone.
+
+Sites that block scripts (Cloudflare, HTTP 403) are retried automatically as a real Chrome browser.
+
+## Command line
 
 ```bash
-# Лучшее качество
-python youtube_downloader.py "https://youtu.be/VIDEO_ID"
-
-# Конкретное качество
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" -q 1080p
-
-# Только аудио
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" --audio-only
-
-# Своё имя файла
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" -o "Моё видео"
-
-# Ultra режим (раздельные потоки, лучшее качество)
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" -m ultra -q 4k
-
-# Обрезка видео (с 1:30 до 5:45)
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" --trim-start 90 --trim-end 345
-
-# Выбор языка аудио
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" --audio-language ru
-
-# Список форматов
-python youtube_downloader.py "https://youtu.be/VIDEO_ID" --list-formats
-
-# Показать возможности
-python youtube_downloader.py --capabilities
+python youtube_downloader.py "https://youtu.be/VIDEO_ID"                        # best quality
+python youtube_downloader.py URL -q 1080p --container mkv --codec best
+python youtube_downloader.py URL --audio-only --audio-format opus --audio-bitrate 128
+python youtube_downloader.py URL --trim-start 1:30 --trim-end 5:45
+python youtube_downloader.py URL --subs en --auto-subs --sponsorblock remove
+python youtube_downloader.py URL --list-formats
+python youtube_downloader.py --capabilities                                     # FFmpeg, JavaScript engine, yt-dlp version
 ```
 
-### Параметры CLI
+Use the Python the launcher prepared: `python_embedded\python.exe` on Windows, `python_embedded/bin/python3` on Linux and macOS, `python` on Termux.
 
-| Параметр           | Сокр. | Описание                                                                         |
-| ------------------ | ----- | -------------------------------------------------------------------------------- |
-| `--quality`        | `-q`  | Качество: `best`, `4k`, `1440p`, `1080p`, `720p`, `480p`, `360p`, `240p`, `144p` |
-| `--mode`           | `-m`  | Режим: `auto`, `ultra`, `standard`                                               |
-| `--output`         | `-o`  | Имя выходного файла                                                              |
-| `--download-path`  | `-d`  | Папка для загрузок                                                               |
-| `--audio-only`     |       | Только аудио (MP3)                                                               |
-| `--trim-start`     |       | Начало обрезки (секунды)                                                         |
-| `--trim-end`       |       | Конец обрезки (секунды)                                                          |
-| `--audio-language` |       | Код языка аудио (en, ru)                                                         |
-| `--list-formats`   |       | Показать доступные форматы                                                       |
-| `--insecure-ssl`   |       | Отключить проверку SSL                                                           |
-| `--capabilities`   |       | Показать возможности загрузчика                                                  |
+| Option | Meaning |
+| --- | --- |
+| `-q`, `--quality` | `best`, `4k`, `1440p`, `1080p`, `720p`, `480p`, `360p`, `240p`, `144p` |
+| `-o`, `--output` | File name without extension |
+| `-d`, `--download-path` | Download folder |
+| `--container` | `mp4` (default), `mkv`, `webm` |
+| `--codec` | `compatible` (H.264/AAC) or `best` (AV1/VP9) |
+| `--audio-only`, `--audio-format`, `--audio-bitrate` | Audio only: `mp3`, `m4a`, `opus`, `flac`, `wav`; `320`, `192`, `128` |
+| `--audio-language` | Audio track language (`en`, `ru`) |
+| `--trim-start`, `--trim-end` | A part of the video: seconds or `H:MM:SS` |
+| `--subs`, `--auto-subs`, `--subs-file` | Subtitle languages, automatic subtitles, a `.srt` file instead of embedding |
+| `--sponsorblock` | `off`, `remove`, `mark` |
+| `--no-chapters`, `--no-thumbnail`, `--no-metadata` | Don't add chapters, cover or tags |
+| `--insecure-ssl` | Don't check SSL certificates |
 
----
+## Configuration
 
-## 📁 Структура проекта
+Environment variables, all optional:
 
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FLASK_HOST` | `127.0.0.1` | Address to listen on. `0.0.0.0` opens it to your network (the panel's `p` does this for you) |
+| `FLASK_PORT` | `5005` | Port |
+| `DOWNLOAD_PATH` | `downloads` | Download folder |
+| `DEFAULT_QUALITY` | `best` | Default quality |
+| `MAX_PARALLEL_DOWNLOADS` | `3` | Downloads at once |
+| `CONCURRENT_FRAGMENTS` | `8` | DASH/HLS fragments downloaded at once (1–32) |
+| `INSECURE_SSL` | `false` | Don't check SSL certificates |
+| `ALLOW_PRIVATE_URLS` | `false` | Allow links to addresses in your local network (10.x, 192.168.x) |
+| `TRUST_PROXY` | `false` | Trust `X-Forwarded-For`, only behind your own reverse proxy |
+| `USE_WAITRESS` | `0` | `1` serves with Waitress instead of Flask's server (the panel always does) |
+| `FLASK_SECRET_KEY` | random | Flask secret key |
+| `DEBUG_MODE` | `false` | Debug mode |
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| Downloads fail or YouTube shows few qualities | Update yt-dlp: `u` in the panel |
+| "Sign in to confirm you're not a bot", age-restricted video | Settings → sign in with your browser |
+| Only 360p, no sound, trimming doesn't work | FFmpeg is missing: `f` in the panel (Termux: `pkg install ffmpeg`) |
+| `ModuleNotFoundError` | `r` in the panel (install or repair packages) |
+| The web interface doesn't start | Port 5005 is busy: set `FLASK_PORT` |
+| SSL certificate errors | Start with `INSECURE_SSL=true` (only on a network you trust) |
+| `Permission denied` on Linux or macOS | `chmod +x launcher.sh` |
+| `Could not create a virtual environment` | `sudo apt install python3-venv` |
+
+## Security
+
+The server listens only on `127.0.0.1` unless you open it to the network. Files are served only from the downloads folder, links to local and private addresses are refused, and error details never reach the browser. See [SECURITY.md](SECURITY.md).
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt pyflakes
+python -m pytest -q
+python -m pyflakes web_app.py youtube_downloader.py config.py tui.py tests
 ```
-YTDL-v2/
-├── youtube_downloader.py   # Движок загрузки
-├── web_app.py              # Flask веб-приложение
-├── config.py               # Настройки
-├── test_quality_fix.py     # Тесты качества
-├── launcher.bat            # Лаунчер Windows
-├── launcher.sh             # Лаунчер Linux/macOS
-├── launcher_termux.sh      # Лаунчер Android/Termux
-├── setup_termux.sh         # Быстрая установка Termux
-├── requirements.txt        # Зависимости Python
-├── templates/
-│   └── index.html          # Веб-интерфейс
-└── downloads/              # Загруженные файлы (создаётся автоматически)
-```
 
----
+| File | What it is |
+| --- | --- |
+| `youtube_downloader.py` | Download engine (yt-dlp, FFmpeg) and the command line |
+| `web_app.py` | Flask web server and API |
+| `config.py` | Settings from environment variables |
+| `tui.py` | Terminal control panel (Textual) |
+| `templates/`, `static/` | Web interface: HTML, CSS, JS, Onest font, Motion; nothing loads from other sites |
+| `launcher.bat`, `launcher.sh`, `launcher_termux.sh` | Launchers |
+| `tests/` | Tests |
 
-## ⚙️ Настройка
-
-Переменные окружения (необязательно):
-
-| Переменная         | По умолчанию  | Описание                           |
-| ------------------ | ------------- | ---------------------------------- |
-| `FLASK_HOST`       | `0.0.0.0`     | Адрес сервера                      |
-| `FLASK_PORT`       | `5005`        | Порт сервера                       |
-| `DOWNLOAD_PATH`    | `./downloads` | Папка загрузок                     |
-| `DEFAULT_QUALITY`  | `best`        | Качество по умолчанию              |
-| `DEBUG_MODE`       | `false`       | Режим отладки                      |
-| `INSECURE_SSL`     | `false`       | Пропуск проверки SSL               |
-| `FLASK_SECRET_KEY` | (авто)        | Секретный ключ Flask               |
-| `USE_WAITRESS`     | `0`           | Использовать Waitress (production) |
-
----
-
-## 🐛 Решение проблем
-
-| Проблема                    | Решение                                                          |
-| --------------------------- | ---------------------------------------------------------------- |
-| `ModuleNotFoundError`       | Запустите Setup в лаунчере или `pip install -r requirements.txt` |
-| Не стартует сервер          | Проверьте, свободен ли порт 5005                                 |
-| Ошибка загрузки             | Обновите yt-dlp: `pip install --upgrade yt-dlp`                  |
-| Нет звука в видео           | Установите FFmpeg                                                |
-| 403 Forbidden               | Автоматические повторы; попробуйте позже                         |
-| Ошибка SSL                  | Включите «Insecure SSL» в интерфейсе или `--insecure-ssl`        |
-| Обрезка не работает         | Убедитесь, что FFmpeg установлен                                 |
-| Низкое качество (макс 360p) | Установите FFmpeg для раздельных потоков                         |
-
-<details>
-<summary><b>Установка FFmpeg</b></summary>
-
-- **Windows:** Автоматически через лаунчер (Setup) или вручную с [ffmpeg.org](https://ffmpeg.org/download.html)
-- **macOS:** `brew install ffmpeg`
-- **Linux:** `sudo apt install ffmpeg`
-- **Termux:** `pkg install ffmpeg`
-
-</details>
-
----
-
-## 🔒 Безопасность
-
-- Все данные обрабатываются локально — никакой телеметрии
-- Защита от Path Traversal, SSRF, XSS, Command Injection
-- Валидация URL и файловых путей
-- Rate limiting на API-эндпоинтах
-- CSP-заголовки безопасности
-
-> Подробнее: [SECURITY.md](SECURITY.md)
-
----
-
-## 🤝 Участие в проекте
-
-1. Форкните репозиторий
-2. Создайте ветку: `git checkout -b feature/my-feature`
-3. Внесите изменения и добавьте тесты
-4. Отправьте PR
-
----
-
-<div align="center">
-
-**Используемые технологии:**
-
-[![yt-dlp](https://img.shields.io/badge/yt--dlp-Engine-red?style=for-the-badge&logo=youtube)](https://github.com/yt-dlp/yt-dlp)
-[![Flask](https://img.shields.io/badge/Flask-Web-black?style=for-the-badge&logo=flask)](https://flask.palletsprojects.com/)
-[![FFmpeg](https://img.shields.io/badge/FFmpeg-Video-green?style=for-the-badge&logo=ffmpeg)](https://ffmpeg.org/)
-[![MoviePy](https://img.shields.io/badge/MoviePy-Merge-blue?style=for-the-badge)](https://zulko.github.io/moviepy/)
-
-![Demo GIF](https://i.imgur.com/9lJrPy3.gif)
-
-⭐ Поставьте звезду, если проект полезен!
-
-[🐛 Сообщить об ошибке](https://github.com/diorhc/YTDL/issues) · [💬 Обсуждения](https://github.com/diorhc/YTDL/discussions) · [⬅️ К корню проекта](../README.md)
-
-</div>
+Releases are built by GitHub Actions when a `v2.*` tag is pushed (`.github/workflows/release-v2.yml`).
