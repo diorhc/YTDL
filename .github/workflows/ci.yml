@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  v2:
+    name: v2 (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        working-directory: v2
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: v2/requirements*.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install flask waitress yt-dlp colorama textual segno "pytest>=8.0" pyflakes
+
+      - name: Pyflakes
+        run: python -m pyflakes web_app.py youtube_downloader.py config.py tui.py tests
+
+      - name: Tests
+        run: python -m pytest -q
+
+  v3-frontend:
+    name: v3 frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: v3
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: v3/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+  v3-rust:
+    name: v3 Rust
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: v3
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v3/src-tauri
+
+      - name: Install Linux dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      # tauri::generate_context! needs the frontend folder to exist
+      - name: Placeholder frontend
+        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+
+      - name: Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -D clippy::suspicious
+
+  scripts:
+    name: CI scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check scripts
+        run: |
+          python3 -m py_compile .github/scripts/*.py
+          bash -n .github/scripts/*.sh v2/launcher.sh v2/launcher_termux.sh

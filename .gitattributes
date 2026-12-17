@@ -1,0 +1,5 @@
+# Windows batch files need CRLF (labels and goto break with LF);
+# shell scripts need LF. The release archives are built on Linux.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh  text eol=lf

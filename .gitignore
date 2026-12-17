@@ -68,3 +68,6 @@ cargo_errors.txt
 *.jks
 *.keystore
 key.properties
+
+# Local notes and audits (not part of the project)
+IMPROVEMENT_PLAN.md
