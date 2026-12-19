@@ -97,6 +97,52 @@ jobs:
       - name: Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -D clippy::suspicious
 
+  v3-android:
+    name: v3 Android
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: v3
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: v3/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v3/src-tauri
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        working-directory: .
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;26.3.11579264"
+
+      - run: npm ci
+
+      # Also generates the Gradle files the tests below need
+      - name: Build debug APK
+        run: npx tauri android build --debug --apk --target x86_64
+
+      - name: Kotlin tests
+        working-directory: v3/src-tauri/gen/android
+        run: bash ./gradlew testUniversalDebugUnitTest -x rustBuildUniversalDebug
+
   scripts:
     name: CI scripts
     runs-on: ubuntu-latest

@@ -23,6 +23,8 @@ pub mod translate;
 pub mod offline_translate;
 pub mod live_watch;
 pub mod secrets;
+pub mod app_update;
+pub mod thumbnails;
 #[cfg(target_os = "android")]
 pub mod android_bridge;
 #[cfg(target_os = "android")]
@@ -311,6 +313,9 @@ pub fn run() {
             tool_install_commands::get_ffmpeg_version,
             tool_install_commands::check_ffmpeg_update,
             tool_install_commands::update_ffmpeg,
+            thumbnails::get_thumbnail,
+            app_update::check_android_update,
+            app_update::install_android_update,
             commands::get_platform,
             commands::take_shared_url,
             diagnostics::run_diagnostics,

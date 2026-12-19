@@ -18,6 +18,7 @@ import {
   AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useThumbnail } from "@/components/Thumbnail";
 import { commands } from "@/lib/tauri";
 import type { StreamInfo, StreamQuality } from "@/lib/tauri";
 
@@ -38,6 +39,7 @@ export function VideoPlayer({
 }: VideoPlayerProps) {
   const { t } = useTranslation();
   const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
+  const poster = useThumbnail(streamInfo?.thumbnail);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -542,7 +544,7 @@ export function VideoPlayer({
                 src={videoSrc}
                 className="w-full h-full object-contain"
                 playsInline
-                poster={streamInfo?.thumbnail}
+                poster={poster}
                 muted={isSeparateStreams ? true : muted}
               />
               {isSeparateStreams && audioSrc && (

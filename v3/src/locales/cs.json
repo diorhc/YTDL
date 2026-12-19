@@ -540,6 +540,8 @@
     "updateAvailable": "Je k dispozici aktualizace",
     "updateDownload": "Stáhnout aktualizaci",
     "updateReady": "Restartovat a aktualizovat",
+    "updateInstall": "Nainstalovat aktualizaci",
+    "updateInstallHint": "Android vás požádá o potvrzení. Pokud chce povolit instalace z YTDL, povolte je, vraťte se a klepněte na tlačítko znovu.",
     "resources": {
       "title": "Zdroje",
       "github": "GitHub",

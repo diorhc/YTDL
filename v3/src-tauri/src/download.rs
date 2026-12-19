@@ -336,6 +336,17 @@ pub fn create_hidden_command(program: &str) -> Command {
         if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
             ld_dirs.push(existing);
         }
+        // The bundled ffmpeg/ffprobe need the libraries youtubedl-android unpacks,
+        // and only those: this is the path the library itself uses.
+        if program.ends_with("libffmpeg.so") || program.ends_with("libffprobe.so") {
+            if let Some(data) = cache_dir.as_ref().and_then(|c| c.parent()) {
+                let packages = data.join("no_backup/youtubedl-android/packages");
+                ld_dirs = ["python", "ffmpeg"]
+                    .iter()
+                    .map(|p| packages.join(p).join("usr/lib").to_string_lossy().to_string())
+                    .collect();
+            }
+        }
         if !ld_dirs.is_empty() {
             cmd.env("LD_LIBRARY_PATH", ld_dirs.join(":"));
         }

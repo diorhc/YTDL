@@ -540,6 +540,8 @@
     "updateAvailable": "Pembaruan tersedia",
     "updateDownload": "Unduh pembaruan",
     "updateReady": "Mulai ulang untuk memperbarui",
+    "updateInstall": "Instal pembaruan",
+    "updateInstallHint": "Android akan meminta konfirmasi. Jika diminta mengizinkan pemasangan dari YTDL, izinkan, kembali, lalu ketuk tombol ini lagi.",
     "resources": {
       "title": "Sumber",
       "github": "GitHub",

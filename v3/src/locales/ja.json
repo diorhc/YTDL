@@ -540,6 +540,8 @@
     "updateAvailable": "更新があります",
     "updateDownload": "更新をダウンロード",
     "updateReady": "再起動して更新",
+    "updateInstall": "アップデートをインストール",
+    "updateInstallHint": "Android が確認を求めます。先に YTDL からのインストールの許可を求められた場合は、許可してから戻り、もう一度このボタンをタップしてください。",
     "resources": {
       "title": "リソース",
       "github": "GitHub",

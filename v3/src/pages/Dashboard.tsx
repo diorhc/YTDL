@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { Thumbnail } from "@/components/Thumbnail";
 import { isActiveStatus } from "@/lib/downloadStatus";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { useTranslation } from "react-i18next";
@@ -331,17 +332,15 @@ function ActiveDownloadRow({ download }: { download: DownloadItem }) {
   return (
     <div className="flex items-center gap-4 p-3 surface-inset hover:bg-accent/20 transition-colors">
       <div className="relative w-16 h-12 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 shadow-sm">
-        {download.thumbnail ? (
-          <img
-            src={download.thumbnail}
-            alt=""
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <div className="flex items-center justify-center w-full h-full">
-            <Activity className="w-5 h-5 text-muted-foreground/50" />
-          </div>
-        )}
+        <Thumbnail
+          url={download.thumbnail}
+          className="w-full h-full object-cover"
+          fallback={
+            <div className="flex items-center justify-center w-full h-full">
+              <Activity className="w-5 h-5 text-muted-foreground/50" />
+            </div>
+          }
+        />
         <div className="absolute inset-0 bg-black/20" />
       </div>
       <div className="flex-1 min-w-0">
@@ -392,17 +391,15 @@ function RecentDownloadRow({ download }: { download: DownloadItem }) {
   return (
     <div className="flex items-center gap-4 p-3 rounded-[16px] hover:bg-muted/30 transition-colors border border-transparent hover:border-border/50 dark:hover:border-white/10">
       <div className="relative w-14 h-10 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 shadow-sm">
-        {download.thumbnail ? (
-          <img
-            src={download.thumbnail}
-            alt=""
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <div className="flex items-center justify-center w-full h-full">
-            <Clock className="w-4 h-4 text-muted-foreground/50" />
-          </div>
-        )}
+        <Thumbnail
+          url={download.thumbnail}
+          className="w-full h-full object-cover"
+          fallback={
+            <div className="flex items-center justify-center w-full h-full">
+              <Clock className="w-4 h-4 text-muted-foreground/50" />
+            </div>
+          }
+        />
       </div>
       <div className="flex-1 min-w-0 flex flex-col justify-center">
         <p className="text-sm font-medium truncate leading-snug">

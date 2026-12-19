@@ -1,6 +1,6 @@
 [package]
 name = "ytdl"
-version = "3.3.0"
+version = "3.3.1"
 description = "YTDL - Cross-platform media downloader & transcriber"
 authors = ["YTDL Contributors"]
 edition = "2021"
@@ -35,7 +35,7 @@ regex = "1"
 log = "0.4"
 env_logger = "0.11"
 thiserror = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "gzip", "socks"] }
 quick-xml = "0.36"
 zip = "2"
 sha2 = "0.10"

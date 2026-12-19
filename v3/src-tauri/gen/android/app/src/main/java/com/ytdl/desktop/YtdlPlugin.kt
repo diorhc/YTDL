@@ -3,11 +3,14 @@ package com.ytdl.desktop
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Log
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -101,21 +104,12 @@ class YtdlPlugin(private val activity: Activity) : Plugin(activity) {
         refreshService(force = true)
       }
       try {
-        val urls = args.args.filter { !it.startsWith("-") && (it.startsWith("http://") || it.startsWith("https://")) }
-        val request = YoutubeDLRequest(urls)
-        // Re-add options in order; values follow their flags.
-        val opts = args.args.filterNot { urls.contains(it) }
-        var i = 0
-        while (i < opts.size) {
-          val flag = opts[i]
-          val next = opts.getOrNull(i + 1)
-          if (next != null && !next.startsWith("-")) {
-            request.addOption(flag, next)
-            i += 2
-          } else {
-            request.addOption(flag)
-            i += 1
-          }
+        val (options, url) = YtdlArgs.split(args.args.toList())
+        // The library adds its own options (--ffmpeg-location) after ours but
+        // before the links, so "--" must travel with the link.
+        val request = YoutubeDLRequest(listOf("--", url))
+        for ((flag, value) in options) {
+          if (value == null) request.addOption(flag) else request.addOption(flag, value)
         }
         val response = YoutubeDL.getInstance().execute(request, args.id) { progress, _, line ->
           if (isDownload && progress >= 0) {
@@ -255,6 +249,42 @@ class YtdlPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  @InvokeArg
+  class InstallArgs {
+    lateinit var path: String
+  }
+
+  /**
+   * Hand a downloaded and verified update to the system installer, which asks
+   * the user to confirm. Until installs from YTDL are allowed (Android 8+),
+   * open that settings page instead and resolve with "permission".
+   */
+  @Command
+  fun installApk(invoke: Invoke) {
+    val args = invoke.parseArgs(InstallArgs::class.java)
+    val res = JSObject()
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
+        activity.startActivity(
+          Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+        )
+        res.put("status", "permission")
+      } else {
+        val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", File(args.path))
+        activity.startActivity(
+          Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        )
+        res.put("status", "installing")
+      }
+      invoke.resolve(res)
+    } catch (e: Throwable) {
+      Log.w(tag, "Could not open the installer", e)
+      invoke.reject(e.message ?: e.toString())
+    }
+  }
+
   /** Text shared to YTDL from another app ("Share → YTDL"), consumed once. */
   @Command
   fun takeSharedText(invoke: Invoke) {
@@ -291,6 +321,28 @@ class YtdlPlugin(private val activity: Activity) : Plugin(activity) {
       return false
     }
     return true
+  }
+}
+
+/** Splits a yt-dlp command line into options and its link. */
+object YtdlArgs {
+  /**
+   * The link is always the last argument. Nothing else is taken for one: an
+   * option's value can be an http address too (`--proxy http://…`).
+   * A "--" separator is dropped; the caller puts it right before the link.
+   */
+  fun split(args: List<String>): Pair<List<Pair<String, String?>>, String> {
+    val url = args.last()
+    require(url.startsWith("http://") || url.startsWith("https://")) { "Not a link: $url" }
+    val opts = args.dropLast(1).filter { it != "--" }
+    val options = mutableListOf<Pair<String, String?>>()
+    var i = 0
+    while (i < opts.size) {
+      val value = opts.getOrNull(i + 1)?.takeIf { !it.startsWith("-") }
+      options.add(opts[i] to value)
+      i += if (value == null) 1 else 2
+    }
+    return options to url
   }
 }
 

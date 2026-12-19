@@ -411,6 +411,14 @@ export const commands = {
 
   // App commands
   getPlatform: () => invoke<string>("get_platform"),
+  /** Cover image bytes of a site the page may not load images from. */
+  getThumbnail: (url: string) => invoke<ArrayBuffer>("get_thumbnail", { url }),
+  /** Android only: a newer version for this device, or null. */
+  checkAndroidUpdate: () =>
+    invoke<{ version: string; size: number } | null>("check_android_update"),
+  /** Android only: downloads the APK if needed and opens the installer. */
+  installAndroidUpdate: () =>
+    invoke<"installing" | "permission">("install_android_update"),
   /** Android: link shared to YTDL from another app (consumed once). */
   takeSharedUrl: () => invoke<string | null>("take_shared_url"),
   getAppVersion: () => invoke<string>("get_app_version"),

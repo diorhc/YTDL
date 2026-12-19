@@ -540,6 +540,8 @@
     "updateAvailable": "Update available",
     "updateDownload": "Download update",
     "updateReady": "Restart to update",
+    "updateInstall": "Install update",
+    "updateInstallHint": "Android will ask you to confirm. If it wants you to allow installs from YTDL first, allow them, come back and tap this button again.",
     "resources": {
       "title": "Resources",
       "github": "GitHub",

@@ -540,6 +540,8 @@
     "updateAvailable": "Update beschikbaar",
     "updateDownload": "Update downloaden",
     "updateReady": "Herstarten om bij te werken",
+    "updateInstall": "Update installeren",
+    "updateInstallHint": "Android vraagt om bevestiging. Als je eerst installaties vanuit YTDL moet toestaan, sta ze toe, ga terug en tik opnieuw op deze knop.",
     "resources": {
       "title": "Bronnen",
       "github": "GitHub",

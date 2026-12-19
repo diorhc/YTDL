@@ -540,6 +540,8 @@
     "updateAvailable": "Güncelleme mevcut",
     "updateDownload": "Güncellemeyi indir",
     "updateReady": "Güncellemek için yeniden başlat",
+    "updateInstall": "Güncellemeyi yükle",
+    "updateInstallHint": "Android onayınızı isteyecek. Önce YTDL'den yüklemelere izin vermenizi isterse izin verin, geri dönün ve bu düğmeye yeniden dokunun.",
     "resources": {
       "title": "Kaynaklar",
       "github": "GitHub",

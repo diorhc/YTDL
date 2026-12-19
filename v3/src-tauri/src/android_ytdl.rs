@@ -138,6 +138,16 @@ pub async fn update(app: &AppHandle) -> Result<String, String> {
     Ok(v["version"].as_str().unwrap_or("").to_string())
 }
 
+/// Opens the system installer for a verified APK (see `app_update`).
+pub async fn install_apk(app: &AppHandle, path: &str) -> Result<String, String> {
+    let p = plugin(app).ok_or("Embedded plugin missing")?;
+    let v: serde_json::Value = p
+        .run_mobile_plugin_async("installApk", serde_json::json!({ "path": path }))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(v["status"].as_str().unwrap_or_default().to_string())
+}
+
 pub async fn take_shared_text(app: &AppHandle) -> Option<String> {
     let p = plugin(app)?;
     let v: serde_json::Value = p.run_mobile_plugin_async("takeSharedText", ()).await.ok()?;
@@ -208,8 +218,8 @@ pub async fn run_download(
     let mut args = download::base_download_args(output_template);
     args.extend(format_args.iter().cloned());
     args.extend(extra_args.iter().cloned());
-    // "--" ends the options: a link can never be read as a yt-dlp flag
-    args.push("--".to_string());
+    // No "--" here: the library appends --ffmpeg-location to the options, and
+    // yt-dlp would read it as a link. YtdlPlugin.kt puts "--" before the link.
     args.push(url.to_string());
 
     // Shared, synchronous line handler (called from the plugin channel).

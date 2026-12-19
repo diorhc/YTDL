@@ -21,7 +21,7 @@ Download the file for your system from [**Releases**](https://github.com/diorhc/
 | Windows 10/11 | `YTDL_x.y.z_x64-setup.exe` or `.msi` | The installer isn't code-signed: if SmartScreen warns, choose **More info → Run anyway**. |
 | Linux | `.AppImage` (any distro), `.deb` (Debian/Ubuntu) or `.rpm` (Fedora) | Make the AppImage executable: `chmod +x YTDL*.AppImage`. |
 | macOS | `.dmg` | Built when the release has one. The app isn't notarized: right-click it → **Open**, or allow it in **System Settings → Privacy & Security**. |
-| Android 7+ | `.apk` | Allow installs from your browser or file manager. yt-dlp, Python and FFmpeg are built in. |
+| Android 7+ | `arm64-v8a.apk` (almost every phone) or `universal.apk` | Allow installs from your browser or file manager. yt-dlp, Python and FFmpeg are built in. |
 
 On first start the desktop app offers to install **yt-dlp**, **FFmpeg** and **Deno** (the JavaScript engine YouTube needs for every quality). They are downloaded from their official servers and checked against the published SHA-256 where one exists.
 

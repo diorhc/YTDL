@@ -29,6 +29,8 @@
 
     <!-- Downloads keep running in the background (DownloadService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- In-app updates: open the system installer for a downloaded APK -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <!-- Package visibility: declare Termux so we can query its installation

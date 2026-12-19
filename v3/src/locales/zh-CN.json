@@ -540,6 +540,8 @@
     "updateAvailable": "有可用更新",
     "updateDownload": "下载更新",
     "updateReady": "重启以更新",
+    "updateInstall": "安装更新",
+    "updateInstallHint": "Android 会请您确认。如果系统先要求允许从 YTDL 安装应用，请允许，然后返回并再次点按此按钮。",
     "resources": {
       "title": "资源",
       "github": "GitHub",

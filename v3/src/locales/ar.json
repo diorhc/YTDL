@@ -540,6 +540,8 @@
     "updateAvailable": "يتوفر تحديث",
     "updateDownload": "تنزيل التحديث",
     "updateReady": "أعد التشغيل للتحديث",
+    "updateInstall": "تثبيت التحديث",
+    "updateInstallHint": "سيطلب منك Android التأكيد. إذا طلب السماح بالتثبيت من YTDL، فاسمح بذلك ثم عُد واضغط على هذا الزر مرة أخرى.",
     "resources": {
       "title": "الموارد",
       "github": "GitHub",

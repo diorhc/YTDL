@@ -15,10 +15,15 @@ so 3.1 asks for windows-x86_64.json, linux-x86_64.json or darwin-aarch64.json.
 
 Keys follow the updater plugin: "<os>-<arch>-<installer>" is tried first, then
 "<os>-<arch>". The plain key points at the default installer for that system.
+
+Android has no updater plugin: the app reads android.json (app_update.rs), with
+the link, size and SHA-256 of the APK for each CPU. Its APKs are signed with the
+Android key, so they have no ".sig".
 """
 
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -80,6 +85,29 @@ def build(assets_dir: str, tag: str, version: str, repo: str, notes: str = "") -
     }
 
 
+# CPU as Rust names it (std::env::consts::ARCH) -> APK name ending
+ANDROID_APKS = {
+    "aarch64": "arm64-v8a",
+    "arm": "armeabi-v7a",
+    "x86_64": "universal",
+    "x86": "universal",
+}
+
+
+def build_android(assets_dir: str, tag: str, version: str, repo: str) -> dict:
+    platforms = {}
+    for arch, abi in ANDROID_APKS.items():
+        name = f"YTDL_{version}_{abi}.apk"
+        with open(os.path.join(assets_dir, name), "rb") as f:
+            data = f.read()
+        platforms[arch] = {
+            "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+    return {"version": version, "platforms": platforms}
+
+
 def key_id(minisign_b64: str) -> str:
     """Key ID of a Tauri pubkey or .sig (base64 of a minisign text file).
 
@@ -129,6 +157,11 @@ def main() -> int:
             f.write(text)
         print(f"wrote {out}")
     print(text)
+    # A missing APK stops the release here: phones would not see the update
+    android = json.dumps(build_android(assets_dir, tag, version, repo), indent=2)
+    with open(os.path.join(assets_dir, "android.json"), "w", encoding="utf-8") as f:
+        f.write(android)
+    print(android)
     return 0
 
 

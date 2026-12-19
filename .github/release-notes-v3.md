@@ -1,4 +1,19 @@
-## YTDL v3.3
+## YTDL v3.3.1
+
+### Android
+
+- **Downloads work again.** 3.3.0 failed with "ffmpeg not found" on every video that needs FFmpeg (merging video and audio, covers, MP3).
+- **Updates inside the app.** About → Check for updates now downloads the new version, checks it and opens the Android installer, instead of sending you to this page. It works from 3.3.1 on, so install this version by hand once.
+- **Smaller downloads.** Separate APKs for 64-bit (`arm64-v8a`, almost every phone) and 32-bit (`armeabi-v7a`) devices. `universal` still fits all.
+- Messages no longer hide under the status bar.
+- Diagnostics and "Install ffmpeg" no longer report the built-in FFmpeg as broken.
+- A proxy with an `http://` address is no longer mistaken for a video link.
+
+### All platforms
+
+- **Covers for every site.** Instagram, TikTok and others showed a broken picture instead of the cover. The app now keeps its own copy, so covers also stay after the site's link expires.
+
+## New in v3.3
 
 ### What's new
 

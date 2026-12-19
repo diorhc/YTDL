@@ -540,6 +540,8 @@
     "updateAvailable": "มีอัปเดต",
     "updateDownload": "ดาวน์โหลดอัปเดต",
     "updateReady": "รีสตาร์ตเพื่ออัปเดต",
+    "updateInstall": "ติดตั้งอัปเดต",
+    "updateInstallHint": "Android จะขอให้คุณยืนยัน หากระบบขอให้อนุญาตการติดตั้งจาก YTDL ก่อน ให้อนุญาต กลับมา แล้วแตะปุ่มนี้อีกครั้ง",
     "resources": {
       "title": "แหล่งข้อมูล",
       "github": "GitHub",

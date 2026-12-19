@@ -187,7 +187,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: npm run tauri:android:build
+        # One APK for every phone, then small ones per CPU for in-app updates
+        run: |
+          npm run tauri:android:build
+          npx tauri android build --apk --split-per-abi --target aarch64 armv7
 
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v7
@@ -245,8 +248,9 @@ jobs:
 
           # Android APK/AAB — rename to match YTDL naming convention
           VERSION=$(echo "${GITHUB_REF_NAME}" | sed 's/^v//')
-          find artifacts/android -type f -name "*.apk" | while read f; do
-            cp "$f" "release-assets/YTDL_${VERSION}_universal.apk"
+          for pair in universal:universal arm64:arm64-v8a arm:armeabi-v7a; do
+            find artifacts/android -type f -name "app-${pair%%:*}-release.apk" \
+              -exec cp {} "release-assets/YTDL_${VERSION}_${pair##*:}.apk" \;
           done
           find artifacts/android -type f -name "*.aab" | while read f; do
             cp "$f" "release-assets/YTDL_${VERSION}_universal.aab"
@@ -255,7 +259,8 @@ jobs:
           echo "Collected release assets:"
           ls -la release-assets/
 
-      # latest.json plus <os>-<arch>.json: the names installed apps request
+      # latest.json plus <os>-<arch>.json: the names installed apps request,
+      # and android.json for the Android app
       - name: Build updater manifest
         run: |
           APP_VERSION=$(jq -r .version src/v3/src-tauri/tauri.conf.json)

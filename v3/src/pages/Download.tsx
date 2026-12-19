@@ -1,3 +1,4 @@
+import { Thumbnail } from "@/components/Thumbnail";
 import { PageHeader } from "@/components/layout/PageHeader";
 import React, {
   useState,
@@ -1157,13 +1158,11 @@ function QualityDialog({
           {/* Header */}
           <div className="p-4 border-b">
             <div className="flex items-start gap-3">
-              {info.thumbnail && (
-                <img
-                  src={info.thumbnail}
-                  alt={info.title}
-                  className="w-24 h-14 rounded object-cover flex-shrink-0"
-                />
-              )}
+              <Thumbnail
+                url={info.thumbnail}
+                alt={info.title}
+                className="w-24 h-14 rounded object-cover flex-shrink-0"
+              />
               <div className="min-w-0 flex-1">
                 <DialogTitle className="text-sm font-semibold leading-snug line-clamp-2 pe-8">
                   {info.title}
@@ -1336,17 +1335,15 @@ const DownloadItemCard = memo(function DownloadItemCard({
     <div className="flex w-full flex-col overflow-hidden p-2.5 shadow-sm transition-colors surface-inset hover:bg-accent/20 sm:flex-row sm:p-3">
       <div className="flex gap-3 sm:gap-4 w-full min-w-0">
         <div className="relative w-24 h-16 sm:w-32 sm:h-20 rounded-xl overflow-hidden flex-shrink-0 bg-muted/50 border border-border/50 shadow-sm">
-          {download.thumbnail ? (
-            <img
-              src={download.thumbnail}
-              alt=""
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="flex items-center justify-center w-full h-full">
-              <FileVideo className="w-8 h-8 text-muted-foreground/40" />
-            </div>
-          )}
+          <Thumbnail
+            url={download.thumbnail}
+            className="w-full h-full object-cover"
+            fallback={
+              <div className="flex items-center justify-center w-full h-full">
+                <FileVideo className="w-8 h-8 text-muted-foreground/40" />
+              </div>
+            }
+          />
           {/* subtle gradient overlay */}
           <div className="absolute inset-0 bg-gradient-to-t from-black/40 to-transparent" />
         </div>

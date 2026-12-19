@@ -1,4 +1,5 @@
 import { memo, useEffect, useState, useMemo } from "react";
+import { Thumbnail } from "@/components/Thumbnail";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
@@ -793,18 +794,16 @@ const VideoCard = memo(function VideoCard({
     <div className="group surface-card overflow-hidden hover:border-border transition-all hover:shadow-md">
       {/* Thumbnail */}
       <div className="relative aspect-video bg-muted">
-        {item.thumbnail ? (
-          <img
-            src={item.thumbnail}
-            alt={item.title}
-            className="w-full h-full object-cover"
-            loading="lazy"
-          />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center">
-            <RssIcon className="w-8 h-8 text-muted-foreground/30" />
-          </div>
-        )}
+        <Thumbnail
+          url={item.thumbnail}
+          alt={item.title}
+          className="w-full h-full object-cover"
+          fallback={
+            <div className="w-full h-full flex items-center justify-center">
+              <RssIcon className="w-8 h-8 text-muted-foreground/30" />
+            </div>
+          }
+        />
 
         {/* Video type badge */}
         {isShort && (
@@ -919,18 +918,16 @@ const ShortCard = memo(function ShortCard({
     >
       {/* Thumbnail — 9:16 aspect ratio for Shorts */}
       <div className="relative aspect-[9/16] bg-muted">
-        {item.thumbnail ? (
-          <img
-            src={item.thumbnail}
-            alt={item.title}
-            className="w-full h-full object-cover"
-            loading="lazy"
-          />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center bg-gradient-to-b from-muted to-muted/50">
-            <Smartphone className="w-8 h-8 text-muted-foreground/30" />
-          </div>
-        )}
+        <Thumbnail
+          url={item.thumbnail}
+          alt={item.title}
+          className="w-full h-full object-cover"
+          fallback={
+            <div className="w-full h-full flex items-center justify-center bg-gradient-to-b from-muted to-muted/50">
+              <Smartphone className="w-8 h-8 text-muted-foreground/30" />
+            </div>
+          }
+        />
 
         {/* Short badge */}
         <div className="absolute top-2 start-2">

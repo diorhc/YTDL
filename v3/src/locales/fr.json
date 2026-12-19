@@ -540,6 +540,8 @@
     "updateAvailable": "Mise à jour disponible",
     "updateDownload": "Télécharger la mise à jour",
     "updateReady": "Redémarrer pour mettre à jour",
+    "updateInstall": "Installer la mise à jour",
+    "updateInstallHint": "Android vous demandera de confirmer. S'il faut d'abord autoriser les installations depuis YTDL, autorisez-les, revenez et touchez à nouveau ce bouton.",
     "resources": {
       "title": "Ressources",
       "github": "GitHub",

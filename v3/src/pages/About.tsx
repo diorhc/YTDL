@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { commands } from "@/lib/tauri";
 import { toast } from "sonner";
+import { listen } from "@tauri-apps/api/event";
 
 const CREDITS = [
   { name: "Tauri", url: "https://tauri.app", roleKey: "framework" },
@@ -44,7 +45,7 @@ type UpdateState =
 
 export function AboutPage() {
   const { t } = useTranslation();
-  const [version, setVersion] = useState("3.3.0");
+  const [version, setVersion] = useState("3.3.1");
   const [updateState, setUpdateState] = useState<UpdateState>("idle");
   const [updateVersion, setUpdateVersion] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -61,7 +62,7 @@ export function AboutPage() {
       .catch(() => {});
   }, []);
 
-  const isDesktop = platform && platform !== "android" && platform !== "ios";
+  const isAndroid = platform === "android";
 
   const handleOpenUrl = async (url: string) => {
     try {
@@ -72,16 +73,12 @@ export function AboutPage() {
   };
 
   const handleCheckUpdate = useCallback(async () => {
-    // On mobile, just open the releases page
-    if (!isDesktop) {
-      handleOpenUrl("https://github.com/diorhc/YTDL/releases/latest");
-      return;
-    }
-
     setUpdateState("checking");
     try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check();
+      // Tauri's updater has no Android support: the app has its own there
+      const update = isAndroid
+        ? await commands.checkAndroidUpdate()
+        : await (await import("@tauri-apps/plugin-updater")).check();
 
       if (update) {
         setUpdateVersion(update.version);
@@ -96,11 +93,28 @@ export function AboutPage() {
       console.error("Update check failed:", err);
       setUpdateState("error");
     }
-  }, [isDesktop, t]);
+  }, [isAndroid, t]);
 
   const handleDownloadAndInstall = useCallback(async () => {
     setUpdateState("downloading");
     setDownloadProgress(0);
+    if (isAndroid) {
+      const unlisten = await listen<number>("app-update-progress", (event) =>
+        setDownloadProgress(event.payload),
+      );
+      try {
+        // The downloaded file is kept, so a second tap only opens the installer
+        await commands.installAndroidUpdate();
+        setUpdateState("ready");
+      } catch (err) {
+        console.error("Update failed:", err);
+        setUpdateState("error");
+        toast.error(String(err));
+      } finally {
+        unlisten();
+      }
+      return;
+    }
     try {
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
@@ -129,7 +143,7 @@ export function AboutPage() {
       setUpdateState("error");
       toast.error(String(err));
     }
-  }, [t]);
+  }, [isAndroid, t]);
 
   const handleRestart = useCallback(async () => {
     try {
@@ -179,6 +193,19 @@ export function AboutPage() {
         );
 
       case "ready":
+        if (isAndroid) {
+          return (
+            <div className="space-y-3">
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t("about.updateInstallHint")}
+              </p>
+              <Button size="sm" onClick={handleDownloadAndInstall}>
+                <Download className="w-4 h-4 me-1.5" />
+                {t("about.updateInstall")}
+              </Button>
+            </div>
+          );
+        }
         return (
           <div className="space-y-2">
             <div className="flex items-center gap-2">

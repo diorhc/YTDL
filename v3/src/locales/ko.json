@@ -540,6 +540,8 @@
     "updateAvailable": "업데이트 가능",
     "updateDownload": "업데이트 다운로드",
     "updateReady": "다시 시작하여 업데이트",
+    "updateInstall": "업데이트 설치",
+    "updateInstallHint": "Android에서 확인을 요청합니다. 먼저 YTDL의 앱 설치를 허용하라고 하면 허용한 뒤 돌아와 이 버튼을 다시 누르세요.",
     "resources": {
       "title": "자료",
       "github": "GitHub",

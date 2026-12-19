@@ -540,6 +540,8 @@
     "updateAvailable": "Có bản cập nhật",
     "updateDownload": "Tải bản cập nhật",
     "updateReady": "Khởi động lại để cập nhật",
+    "updateInstall": "Cài đặt bản cập nhật",
+    "updateInstallHint": "Android sẽ yêu cầu bạn xác nhận. Nếu cần cho phép cài đặt từ YTDL trước, hãy cho phép, quay lại và nhấn nút này lần nữa.",
     "resources": {
       "title": "Tài nguyên",
       "github": "GitHub",
